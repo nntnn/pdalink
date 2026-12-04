@@ -1269,6 +1269,7 @@ def direct_join_watcher(tmp_path, **options):
     watcher = pdalink_watch.PdaLinkWatcher(config, runner=runner, probe=ok_probe,
                                          boot_clock=lambda: now[0], stdout=output)
     watcher.direct_ready = mock.Mock(return_value=False)
+    watcher.allow_legacy_managed_join = mock.Mock(return_value=True)
     return watcher, runner, output, now
 
 

@@ -168,6 +168,9 @@ class PdaLinkWindow(Adw.ApplicationWindow):
         "proxy": "Android proxy",
         "system": "Ubuntu tunnel",
         "hotspot": "Local Hotspot",
+        "wifi_link": "Wi-Fi Direct link",
+        "internet": "HTTPS through proxy",
+        "upstream": "Phone upstream to test site",
         "hotspot_target": "Linux target relay",
         "resume": "Resume recovery",
     }
