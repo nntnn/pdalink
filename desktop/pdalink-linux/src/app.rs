@@ -1,0 +1,354 @@
+use std::{
+    io::{self, IsTerminal, Read},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use clap::{Args, Parser, Subcommand};
+use pdalink_core::{Paths, RuntimeState, parse_connection_uri};
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+use crate::{
+    daemon,
+    state::{self, PROXY_READY},
+    wifi::{DEFAULT_TEST_URL, DEFAULT_TIMEOUT, JoinOptions, Wifi, link_status, load_profile},
+};
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+pub type Result<T> = std::result::Result<T, Error>;
+pub fn problem(message: impl Into<String>) -> Error {
+    io::Error::other(message.into()).into()
+}
+
+const MAX_URI_BYTES: u64 = 4096;
+
+#[derive(Parser)]
+#[command(name = "pdalink", version, about = "PdaLink Linux client")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Print the last recorded Linux client status
+    Status(Output),
+    /// Import a connection URI from stdin or a QR image
+    ConnectionImport(Import),
+    /// Manage a saved connection
+    Connection {
+        #[command(subcommand)]
+        command: Connection,
+    },
+    /// Join, leave, or inspect the managed Wi-Fi connection
+    Wifi {
+        #[command(subcommand)]
+        command: WifiCommand,
+    },
+    /// Run an HTTPS request through the imported proxy
+    Proxy {
+        #[command(subcommand)]
+        command: ProxyCommand,
+    },
+    /// Check system tunnel prerequisites or stop the managed tunnel
+    System {
+        #[command(subcommand)]
+        command: SystemCommand,
+    },
+    /// Serve client state on the session bus
+    Daemon,
+}
+
+#[derive(Args)]
+struct Output {
+    /// Print compact JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct Interface {
+    /// Select the named NetworkManager Wi-Fi interface
+    #[arg(long)]
+    iface: Option<String>,
+}
+
+#[derive(Args)]
+struct Join {
+    #[command(flatten)]
+    interface: Interface,
+    /// Maximum seconds to wait per activation or PAC check
+    #[arg(long, default_value = "15", value_parser = duration)]
+    verify_timeout: Duration,
+}
+
+#[derive(Args)]
+struct Import {
+    /// Read a local PNG or JPEG containing a single connection QR
+    #[arg(long)]
+    image: Option<PathBuf>,
+    /// Save the profile for a later Wi-Fi join
+    #[arg(long)]
+    no_connect: bool,
+    #[command(flatten)]
+    join: Join,
+}
+
+#[derive(Subcommand)]
+enum Connection {
+    Import(Import),
+    Status(Output),
+}
+
+#[derive(Subcommand)]
+enum WifiCommand {
+    #[command(visible_alias = "connect")]
+    Join(Join),
+    Leave(Interface),
+    Status {
+        #[command(flatten)]
+        interface: Interface,
+        #[command(flatten)]
+        output: Output,
+    },
+    #[command(visible_alias = "curl-test")]
+    Test(Probe),
+}
+
+#[derive(Subcommand)]
+enum ProxyCommand {
+    Test(Probe),
+}
+
+#[derive(Args)]
+struct Probe {
+    /// HTTPS URL to request through the proxy
+    #[arg(long, default_value = DEFAULT_TEST_URL)]
+    url: String,
+    /// Maximum seconds to wait per probe stage
+    #[arg(long, default_value = "15", value_parser = duration)]
+    verify_timeout: Duration,
+    #[command(flatten)]
+    output: Output,
+}
+
+#[derive(Subcommand)]
+enum SystemCommand {
+    /// Verify the connection before reporting the Phase A tunnel status
+    Start,
+    /// Stop a Rust-owned system tunnel
+    Stop,
+    Status(Output),
+}
+
+pub async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let paths = Paths::discover()?;
+    let cancel = CancellationToken::new();
+    let listener = tokio::spawn(watch_signals(cancel.clone()));
+    let result = dispatch(cli.command, paths, &cancel).await;
+    listener.abort();
+    result
+}
+
+async fn dispatch(command: Command, paths: Paths, cancel: &CancellationToken) -> Result<()> {
+    match command {
+        Command::ConnectionImport(import)
+        | Command::Connection {
+            command: Connection::Import(import),
+        } => import_connection(&paths, import, cancel).await,
+        Command::Status(output)
+        | Command::Connection {
+            command: Connection::Status(output),
+        }
+        | Command::System {
+            command: SystemCommand::Status(output),
+        } => print_json(
+            &state::public(&RuntimeState::load(&paths.state_file())?),
+            output.json,
+        ),
+        Command::Wifi {
+            command: WifiCommand::Join(join),
+        } => {
+            let wifi = Wifi::lock(&paths)?;
+            let profile = load_profile(&paths)?;
+            let status = wifi
+                .join(
+                    &profile,
+                    JoinOptions {
+                        iface: join.interface.iface.as_deref(),
+                        timeout: join.verify_timeout,
+                        cancel,
+                        persist: false,
+                    },
+                )
+                .await?;
+            print_json(&state::public(&status), false)
+        }
+        Command::Wifi {
+            command: WifiCommand::Leave(interface),
+        } => Wifi::lock(&paths)?.leave(interface.iface.as_deref()).await,
+        Command::Wifi {
+            command: WifiCommand::Status { interface, output },
+        } => {
+            let status = link_status(&paths, interface.iface.as_deref()).await?;
+            print_json(&status, output.json)
+        }
+        Command::Proxy {
+            command: ProxyCommand::Test(options),
+        }
+        | Command::Wifi {
+            command: WifiCommand::Test(options),
+        } => {
+            let status = probe(&paths, options, cancel).await?;
+            if status.mode == PROXY_READY {
+                return Ok(());
+            }
+            Err(problem("proxy test failed"))
+        }
+        Command::System {
+            command: SystemCommand::Start,
+        } => {
+            let options = Probe {
+                url: DEFAULT_TEST_URL.into(),
+                verify_timeout: DEFAULT_TIMEOUT,
+                output: Output { json: false },
+            };
+            probe(&paths, options, cancel).await?;
+            Err(problem("system tunnel activation is deferred to Phase B"))
+        }
+        Command::System {
+            command: SystemCommand::Stop,
+        } => {
+            println!("No Rust-managed system tunnel is active.");
+            Ok(())
+        }
+        Command::Daemon => daemon::run(paths, cancel).await,
+    }
+}
+
+async fn import_connection(
+    paths: &Paths,
+    options: Import,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let input = match options.image {
+        Some(path) => read_qr(&path)?,
+        None => read_stdin()?,
+    };
+    let raw = std::str::from_utf8(&input).map_err(|_| problem("connection URI must be UTF-8"))?;
+    let profile = parse_connection_uri(raw.trim())?;
+    drop(input);
+
+    let wifi = Wifi::lock(paths)?;
+    println!("Transport: {}", profile.transport.as_str());
+    println!("Network: {:?}", profile.ssid);
+    println!("Security: {}", profile.security.as_str());
+    println!("Proxy: {}", profile.proxy.url());
+    if options.no_connect {
+        return wifi.save_profile(&profile);
+    }
+    let status = wifi
+        .join(
+            &profile,
+            JoinOptions {
+                iface: options.join.interface.iface.as_deref(),
+                timeout: options.join.verify_timeout,
+                cancel,
+                persist: true,
+            },
+        )
+        .await?;
+    print_json(&state::public(&status), false)
+}
+
+async fn probe(paths: &Paths, options: Probe, cancel: &CancellationToken) -> Result<RuntimeState> {
+    let wifi = Wifi::lock(paths)?;
+    let profile = load_profile(paths)?;
+    let status = wifi
+        .proxy_test(&profile, &options.url, options.verify_timeout, cancel)
+        .await?;
+    print_json(&state::public(&status), options.output.json)?;
+    Ok(status)
+}
+
+fn read_stdin() -> Result<Zeroizing<Vec<u8>>> {
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        return Err(problem("pipe the connection URI to stdin or use --image"));
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_URI_BYTES as usize + 1));
+    stdin
+        .lock()
+        .take(MAX_URI_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_URI_BYTES {
+        return Err(problem("connection URI is too long"));
+    }
+    Ok(bytes)
+}
+
+fn read_qr(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    let mut image = image::ImageReader::open(path)?.with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    image.limits(limits);
+    let pixels = image.decode()?.into_luma8();
+    let (width, height) = pixels.dimensions();
+    let pixels = Zeroizing::new(pixels.into_raw());
+    let mut image =
+        rqrr::PreparedImage::prepare_from_greyscale(width as usize, height as usize, |x, y| {
+            pixels[y * width as usize + x]
+        });
+    let grids = image.detect_grids();
+    let [grid] = grids.as_slice() else {
+        return Err(problem("the image must contain exactly one readable QR"));
+    };
+    let mut raw = Zeroizing::new(Vec::with_capacity(MAX_URI_BYTES as usize + 1));
+    grid.decode_to(&mut *raw)
+        .map_err(|_| problem("could not read the connection QR"))?;
+    if raw.len() as u64 > MAX_URI_BYTES {
+        return Err(problem("connection URI is too long"));
+    }
+    Ok(raw)
+}
+
+fn print_json(value: &impl serde::Serialize, compact: bool) -> Result<()> {
+    let output = if compact {
+        serde_json::to_string(value)?
+    } else {
+        serde_json::to_string_pretty(value)?
+    };
+    println!("{output}");
+    Ok(())
+}
+
+fn duration(seconds: &str) -> std::result::Result<Duration, String> {
+    let seconds = seconds
+        .parse::<f64>()
+        .map_err(|_| "timeout must be in seconds")?;
+    if !(0.1..=300.0).contains(&seconds) {
+        return Err("timeout must be between 0.1 and 300 seconds".into());
+    }
+    Ok(Duration::from_secs_f64(seconds))
+}
+
+async fn watch_signals(cancel: CancellationToken) {
+    use tokio::signal::{
+        ctrl_c,
+        unix::{SignalKind, signal},
+    };
+
+    if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+        tokio::select! {
+            _ = ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    } else {
+        let _ = ctrl_c().await;
+    }
+    cancel.cancel();
+}
