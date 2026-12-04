@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use pdalink_tun::RouteDnsGuard;
 use sha2::{Digest, Sha256};
+use tokio::io::{self as tokio_io, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use tun::AbstractDevice;
 use windows::Win32::Foundation::{
@@ -119,10 +120,21 @@ impl Tunnel {
     }
 
     pub async fn run(self, proxy: SocketAddrV4, cancel: &CancellationToken) -> io::Result<()> {
-        pdalink_tun::run(self.device, MTU, proxy, DNS, self.network, cancel)
-            .await
-            .map(|_| ())
-            .map_err(io::Error::other)
+        let (mut shutdown, reader) = self.device.split()?;
+        let device = tokio_io::join(reader, shutdown.clone());
+        let engine = pdalink_tun::run(device, MTU, proxy, DNS, self.network, cancel);
+        tokio::pin!(engine);
+        // The Wintun receive worker waits on a native event. Signal it while
+        // the session is still open, before the engine's packet task is dropped.
+        let (result, stopped) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let stopped = shutdown.shutdown().await;
+                (engine.await, stopped)
+            }
+            result = &mut engine => (result, shutdown.shutdown().await),
+        };
+        result.map(|_| ()).map_err(io::Error::other).and(stopped)
     }
 }
 
