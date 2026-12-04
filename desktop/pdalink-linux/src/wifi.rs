@@ -258,7 +258,9 @@ impl Wifi<'_> {
         if previous.mode != PROXY_READY && !options.background {
             state::publish(self.paths, &mut status)?;
         }
-        let result = self.join_and_probe(profile, options, &mut status).await;
+        let result = self
+            .join_and_probe(profile, options, &mut status, previous.mode == PROXY_READY)
+            .await;
         if let Err(error) = result {
             if status.connection.link == CheckState::Pending {
                 status.connection.set_link(CheckState::Failed);
@@ -284,10 +286,16 @@ impl Wifi<'_> {
         profile: &ConnectionProfile,
         options: JoinOptions<'_>,
         status: &mut RuntimeState,
+        previously_ready: bool,
     ) -> Result<()> {
         let nm = NetworkManager::connect().await?;
         let (mut registration, peer) = self.register(&nm, profile, &options).await?;
         let current = verify_link(&nm, &registration, profile).await.ok();
+        if current.is_none() && options.background && previously_ready {
+            // Park system mode before waiting for discovery or authentication.
+            status.connection.set_link(CheckState::Failed);
+            state::publish(self.paths, status)?;
+        }
         let result = async {
             let active_iface = match current {
                 Some(ref iface) => iface.clone(),
@@ -367,11 +375,61 @@ impl Wifi<'_> {
                 .await?
             }
         };
+        if let Some(iface) = self
+            .join_native_attempt(nm, registration, profile, options, &device, peer)
+            .await?
+        {
+            return Ok(iface);
+        }
+        nm.deactivate_owned(registration.owner()?).await?;
+        let stopped = async {
+            loop {
+                if nm.active_uuid(&device).await?.is_none() && nm.device_state(&device).await? == 30
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        phase(
+            stopped,
+            options.timeout.min(Duration::from_secs(3)),
+            options.cancel,
+            "Wi-Fi Direct did not deactivate the failed group",
+        )
+        .await?;
+        eprintln!("Wi-Fi Direct group formation failed; refreshing the registered beacon");
+        let peer = radio::discover(
+            &registration.iface,
+            &profile.ssid,
+            Some(expected),
+            options.cancel,
+        )
+        .await?;
+        self.join_native_attempt(nm, registration, profile, options, &device, peer)
+            .await?
+            .ok_or_else(|| problem("Wi-Fi Direct key negotiation failed"))
+    }
+
+    async fn join_native_attempt(
+        &self,
+        nm: &NetworkManager,
+        registration: &Registration,
+        profile: &ConnectionProfile,
+        options: &JoinOptions<'_>,
+        device: &zbus::zvariant::OwnedObjectPath,
+        peer: Peer,
+    ) -> Result<Option<String>> {
+        let expected = registration
+            .go_address
+            .as_deref()
+            .ok_or_else(|| problem("missing registered group owner"))?;
         if peer.address != expected {
             return Err(problem(
                 "discovered phone does not match the registered group owner",
             ));
         }
+        let name = registration.device_iface();
         let owner = registration.owner()?;
         let nm_profile = nm.native_profile(owner, &name, expected).await?;
         let group = supplicant::prepare(
@@ -383,7 +441,7 @@ impl Wifi<'_> {
         )
         .await?;
         let result = async {
-            let current = nm.active_uuid(&device).await?;
+            let current = nm.active_uuid(device).await?;
             if current.is_some_and(|uuid| uuid != owner) {
                 return Err(problem("another connection owns the Wi-Fi Direct device"));
             }
@@ -391,13 +449,13 @@ impl Wifi<'_> {
                 return Err(problem("Wi-Fi join cancelled"));
             }
             if current.is_none() {
-                nm.activate_native(&nm_profile, &device).await.map_err(|error| {
+                nm.activate_native(&nm_profile, device).await.map_err(|error| {
                     problem(format!("Wi-Fi Direct setup/WPS: NetworkManager could not start activation ({error})"))
                 })?;
             }
             let configuring = async {
                 loop {
-                    if nm.device_state(&device).await? == 50 && nm.active_uuid(&device).await? == Some(owner) {
+                    if nm.device_state(device).await? == 50 && nm.active_uuid(device).await? == Some(owner) {
                         return Ok(None);
                     }
                     if let Ok(iface) = verify_link(nm, registration, profile).await {
@@ -407,13 +465,17 @@ impl Wifi<'_> {
                 }
             };
             if let Some(iface) = phase(configuring, options.timeout, options.cancel, "Wi-Fi Direct setup/WPS: NetworkManager did not reach configuring state").await? {
-                return Ok(iface);
+                return Ok(Some(iface));
+            }
+            let failures = supplicant::FormationFailures::subscribe(nm.bus(), &registration.iface).await.ok();
+            if options.cancel.is_cancelled() {
+                return Err(problem("Wi-Fi join cancelled"));
             }
             supplicant::join(nm.bus(), &registration.iface, &group, peer.frequency).await?;
             let mut stage = "Wi-Fi Direct key negotiation failed";
             let ip_setup = async {
                 loop {
-                    let device_state = nm.device_state(&device).await?;
+                    let device_state = nm.device_state(device).await?;
                     if (70..=100).contains(&device_state) {
                         stage = "Wi-Fi Direct DHCP/IP address assignment failed";
                     }
@@ -426,8 +488,28 @@ impl Wifi<'_> {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             };
+            let finish = async {
+                let formation_failed = async {
+                    match failures {
+                        Some(failures) => failures.wait().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::pin!(ip_setup);
+                tokio::select! {
+                    () = formation_failed => {
+                        // NM can form a group independently while our join is in flight.
+                        if (70..=100).contains(&nm.device_state(device).await?) {
+                            ip_setup.await.map(Some)
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    result = &mut ip_setup => result.map(Some),
+                }
+            };
             // Preserve the strongest observed failure stage on timeout.
-            match phase(ip_setup, options.timeout, options.cancel, "Wi-Fi Direct IP setup timed out").await {
+            match phase(finish, options.timeout, options.cancel, "Wi-Fi Direct IP setup timed out").await {
                 Err(_) if !options.cancel.is_cancelled() => Err(problem(stage)),
                 result => result,
             }
@@ -483,7 +565,7 @@ impl Wifi<'_> {
                     .await?
                 }
             };
-            peer.bssid.or(Some(peer.address))
+            Some(peer.bssid)
         } else {
             registration.managed_bssid.clone()
         };

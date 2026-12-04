@@ -23,7 +23,14 @@ pub async fn status(bus: &Connection, iface: &str) -> zbus::Result<P2pStatus> {
     })
 }
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    future::pending,
+    time::Duration,
+};
+
+use futures_util::StreamExt;
+use zbus::{MatchRule, MessageStream, message::Type, proxy::SignalStream, zvariant::OwnedValue};
 
 use serde::Deserialize;
 use zbus::zvariant::{ObjectPath, Value};
@@ -32,6 +39,59 @@ use crate::{
     app::{Result, problem},
     privileged,
 };
+
+pub struct FormationFailures {
+    added: SignalStream<'static>,
+    failures: MessageStream,
+    paths: HashSet<OwnedObjectPath>,
+    prefix: String,
+}
+
+impl FormationFailures {
+    pub async fn subscribe(bus: &Connection, iface: &str) -> zbus::Result<Self> {
+        let manager = Proxy::new(bus, NAME, PATH, NAME).await?;
+        let parent: OwnedObjectPath = manager.call("GetInterface", &(iface,)).await?;
+        let added = manager.receive_signal("InterfaceAdded").await?;
+        let rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender(NAME)?
+            .interface(P2P_DEVICE)?
+            .member("GroupFormationFailure")?
+            .build();
+        let failures = MessageStream::for_match_rule(rule, bus, None).await?;
+        Ok(Self {
+            added,
+            failures,
+            paths: HashSet::from([parent]),
+            prefix: format!("p2p-{iface}-"),
+        })
+    }
+
+    pub async fn wait(mut self) {
+        loop {
+            tokio::select! {
+                // A separate group interface can emit failure just before it is removed.
+                // Consume InterfaceAdded first so the group path can still be attributed.
+                biased;
+                Some(added) = self.added.next() => {
+                    let parsed = added.body().deserialize::<(OwnedObjectPath, HashMap<String, OwnedValue>)>();
+                    if let Ok((path, properties)) = parsed
+                        && let Some(name) = properties.get("Ifname").and_then(|value| <&str>::try_from(value).ok())
+                        && name.starts_with(&self.prefix)
+                    {
+                        self.paths.insert(path);
+                    }
+                }
+                Some(Ok(failure)) = self.failures.next() => {
+                    if failure.header().path().is_some_and(|path| self.paths.iter().any(|candidate| candidate.as_str() == path.as_str())) {
+                        return;
+                    }
+                }
+                else => pending().await,
+            }
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "kebab-case")]
