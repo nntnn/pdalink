@@ -101,6 +101,33 @@ class FixedGroupReconnectTest(unittest.TestCase):
         auto.assert_called_once_with(self.registration, False)
         down.assert_called_once_with(self.registration, strict=True)
 
+    def test_disconnect_retries_as_root_if_registered_uuid_stays_active(self):
+        profile_uuid = self.registration.uuid
+        show = ["nmcli", "-t", "-f", "UUID", "connection", "show", "--active"]
+        down = ["nmcli", "--wait", "5", "connection", "down", "uuid", profile_uuid]
+        other_wifi = "8d27fe28-5d2c-41c6-98d6-65ceba342d06\n"
+        active = client.CommandResult(0, profile_uuid + "\n" + other_wifi)
+        inactive = client.CommandResult(0, other_wifi)
+        for final_state in (inactive, active):
+            with (
+                self.subTest(final_state=final_state),
+                mock.patch.object(client.os, "geteuid", return_value=1000),
+                mock.patch.object(client, "run_command", side_effect=[
+                    active, client.CommandResult(0), active, client.CommandResult(0), final_state,
+                ]) as run,
+            ):
+                if final_state == inactive:
+                    client.deactivate_registered_wifi(self.registration, strict=True)
+                else:
+                    with self.assertRaisesRegex(client.WifiDirectError, "Could not disconnect"):
+                        client.deactivate_registered_wifi(self.registration, strict=True)
+            self.assertEqual([call.args[0] for call in run.call_args_list],
+                             [show, down, show, ["sudo", "-n", *down], show])
+
+        with mock.patch.object(client, "run_command", return_value=inactive) as run:
+            client.deactivate_registered_wifi(self.registration, strict=True)
+        run.assert_called_once_with(show, 3.0)
+
     def test_peer_is_matched_by_group_ssid_and_device_address(self):
         outputs = {
             ("p2p_peers", "discovered"): "11:22:33:44:55:66\n7a:46:d4:b5:8b:39\n",

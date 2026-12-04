@@ -1096,12 +1096,25 @@ def set_registered_wifi_autoconnect(registration: WifiDirectRegistration, enable
 
 def deactivate_registered_wifi(registration: WifiDirectRegistration, *, restore: bool = True,
                                strict: bool = False) -> None:
-    active = run_command(["nmcli", "-t", "-f", "UUID", "connection", "show", "--active"], 3.0)
-    if active.returncode or registration.uuid in active.stdout.splitlines():
-        result = authorized_wifi_command(
-            ["nmcli", "--wait", "5", "connection", "down", "uuid", registration.uuid], 7.0)
-        if strict and result.returncode:
-            raise WifiDirectError("Could not disconnect the registered Wi-Fi Direct profile")
+    def is_active() -> bool | None:
+        result = run_command(["nmcli", "-t", "-f", "UUID", "connection", "show", "--active"], 3.0)
+        return None if result.returncode else registration.uuid in result.stdout.splitlines()
+
+    if is_active() is not False:
+        command = ["nmcli", "--wait", "5", "connection", "down", "uuid", registration.uuid]
+        run_command(command, 7.0)
+        active = is_active()
+        # nmcli can return success before NetworkManager rejects a VPN or P2P
+        # deactivation. Verify this UUID, including while it is still activating.
+        if active is not False and os.geteuid() != 0:
+            run_command(["sudo", "-n", *command], 7.0)
+            active = is_active()
+        if active is not False:
+            if strict:
+                if active is None:
+                    raise WifiDirectError("Could not verify the registered Wi-Fi Direct profile was disconnected")
+                raise WifiDirectError("Could not disconnect the registered Wi-Fi Direct profile")
+            return
     if restore and registration.previous_uuid and not wifi_device_active_uuid(registration.iface):
         result = authorized_wifi_command(["nmcli", "--wait", "15", "connection", "up", "uuid",
                                          registration.previous_uuid, "ifname", registration.iface], 17.0)
