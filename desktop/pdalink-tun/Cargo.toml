@@ -1,0 +1,13 @@
+[package]
+name = "pdalink-tun"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+# This release matches eed123fbbec06295bf83f9be36d5a0f64ed9a8cb in tools/build_ios.sh.
+tun2proxy = { version = "=0.8.2", default-features = false }
