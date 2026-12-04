@@ -1,66 +1,263 @@
-"""Offline reconnect contracts; never invoke networking tools."""
+"""Offline Wi-Fi Direct registration and reconnect contracts."""
 import argparse
-import io
 from contextlib import redirect_stdout
+import io
+import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import unittest
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'linux'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "linux"))
 import pdalink_lite as client
 
 
 class FixedGroupReconnectTest(unittest.TestCase):
-    def test_imported_profile_add_and_update_retain_local_only_autoconnect(self):
-        for existing in (None, client.NmActiveConnection('pdalink-wifi-direct', '802-11-wireless')):
-            with self.subTest(existing=existing), \
-                    mock.patch.object(client.shutil, 'which', return_value='nmcli'), \
-                    mock.patch.object(client, 'wifi_connection_profiles_for_ssid', return_value=[]), \
-                    mock.patch.object(client, 'saved_nm_connection_named', return_value=existing), \
-                    mock.patch.object(client, 'run_command', return_value=client.CommandResult(0, '', '')) as run:
-                self.assertEqual(client.prepare_wifi_direct_profile(
-                    'DIRECT-PD-PdaLink-ABC123', 'dummy-password', autoconnect=True),
-                    'pdalink-wifi-direct')
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.registration_path = Path(directory.name) / "registration.json"
+        environment = mock.patch.dict(os.environ, {
+            "PDALINK_WIFI_DIRECT_REGISTRATION": str(self.registration_path),
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.bundle = client.ConnectionBundle(
+            "wifi-direct", "DIRECT-PD-PdaLink-ABC123", "wpa2-psk", "dummy-password",
+            "http://192.168.49.1:8001", "192.168.49.1", 8001,
+        )
+        self.registration = client.WifiDirectRegistration(
+            self.bundle, "98368aff-40dd-47a5-9b4c-f47907dc84e7", "wlp1s0", True,
+        )
+
+    def test_concurrency_per_combination_obeys_channel_and_shared_role_limits(self):
+        iw = """
+        valid interface combinations:
+          * #{ managed, P2P-client } <= 1, #{ P2P-device } <= 1,
+            total <= 3, #channels <= 2
+          * #{ managed } <= 1, #{ P2P-client } <= 1, #{ P2P-device } <= 1,
+            total <= 2, #channels <= 2
+          * #{ managed } <= 1, #{ AP, P2P-client, P2P-GO } <= 1, #{ P2P-device } <= 1,
+            total <= 3, #channels <= 1
+        Supported commands:
+          * #{ managed } <= 1, #{ P2P-client } <= 1, total <= 2, #channels <= 2
+        """
+        self.assertEqual(client.parse_iw_concurrency(iw), 1)
+        self.assertEqual(client.parse_iw_concurrency(iw.split("          *")[0] +
+                         "          * #{ managed, P2P-client } <= 1, total <= 2, #channels <= 1"), 0)
+        self.assertIsNone(client.parse_iw_concurrency("failed to query PHY"))
+
+    def test_registered_profiles_are_local_only_and_only_native_autoconnects(self):
+        for native in (False, True):
+            profile = client.replace(self.registration, native=native)
+            with self.subTest(native=native), mock.patch.object(client, "authorized_wifi_command",
+                    return_value=client.CommandResult(0)) as run:
+                client.add_registered_wifi_direct_profile(profile, "7a:46:d4:b5:8b:39")
                 command = run.call_args.args[0]
+                self.assertNotIn(self.bundle.password, " ".join(command))
+                self.assertEqual(command[command.index("type") + 1], "wifi-p2p" if native else "wifi")
                 for key, value in {
-                    'connection.autoconnect': 'yes', 'connection.autoconnect-retries': '0',
-                    'ipv4.never-default': 'yes', 'ipv4.ignore-auto-dns': 'yes',
-                    'ipv6.method': 'disabled', 'ipv6.never-default': 'yes',
-                    'ipv6.ignore-auto-dns': 'yes', 'wifi-sec.psk-flags': '0',
+                    "connection.autoconnect": "no", "ipv4.never-default": "yes",
+                    "ipv4.ignore-auto-dns": "yes", "ipv6.method": "disabled",
+                    "ipv6.never-default": "yes", "ipv6.ignore-auto-dns": "yes",
                 }.items():
                     self.assertEqual(command[command.index(key) + 1], value)
+                run.reset_mock()
+                self.assertTrue(client.set_registered_wifi_autoconnect(profile, True))
+                if native:
+                    self.assertIn("yes", run.call_args.args[0])
+                else:
+                    run.assert_not_called()
 
-    def test_qr_import_verifies_before_persisting_pac_without_rejoining(self):
-        bundle = client.ConnectionBundle('wifi-direct', 'DIRECT-PD-PdaLink-ABC123',
-                                        'wpa2-psk', 'dummy-password',
-                                        'http://192.168.49.1:8001', '192.168.49.1', 8001)
-        with tempfile.TemporaryDirectory() as directory:
-            args = argparse.Namespace(uri=client.build_connection_uri(bundle), image='', camera=False,
-                                      iface=None, verify_timeout=1, no_connect=False, internet=True,
-                                      state_file=str(Path(directory) / 'proxy.json'))
-            events = []
-            with mock.patch.object(client, 'prepare_wifi_direct_profile', return_value='pdalink-wifi-direct') as prepare, \
-                    mock.patch.object(client, 'run_nmcli', return_value=0), \
-                    mock.patch.object(client, 'verify_after_connect', side_effect=lambda *a: events.append('verify') or 0), \
-                    mock.patch.object(client, 'enable_gnome_wifi_proxy', side_effect=lambda **kw: events.append('pac')) as enable, \
-                    redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(client.connection_import(args), 0)
-            self.assertEqual(events, ['verify', 'pac'])
-            self.assertTrue(prepare.call_args.kwargs['autoconnect'])
-            self.assertFalse(enable.call_args.kwargs['disconnect_on_stop'])
-            self.assertNotIn('dummy-password', output.getvalue())
+    def test_native_migration_disables_only_same_legacy_managed_profile(self):
+        nmcli = "one:pdalink-wifi-direct:802-11-wireless\ntwo:pdalink-wifi-direct:802-11-wireless\nthree:home:802-11-wireless"
+        responses = [
+            client.CommandResult(0, nmcli),
+            client.CommandResult(0, self.bundle.ssid + "\nyes\nyes\nyes\n"),
+            client.CommandResult(0, "DIRECT-other\nyes\nyes\nyes\n"),
+        ]
+        with (
+            mock.patch.dict(os.environ, clear=True),
+            mock.patch.object(client, "run_command", side_effect=responses),
+            mock.patch.object(client, "authorized_wifi_command", return_value=client.CommandResult(0)) as update,
+        ):
+            client.disable_legacy_managed_wifi_autoconnect(self.bundle.ssid)
+        update.assert_called_once_with([
+            "nmcli", "connection", "modify", "uuid", "one", "connection.autoconnect", "no",
+        ])
+
+    def test_registration_is_private_and_stop_persists_across_watcher_restart(self):
+        client.save_wifi_direct_registration(self.registration)
+        self.assertEqual(stat.S_IMODE(self.registration_path.stat().st_mode), 0o600)
+        self.assertEqual(client.load_wifi_direct_registration(), self.registration)
+        with (
+            mock.patch.object(client, "deactivate_registered_wifi") as down,
+            mock.patch.object(client, "set_registered_wifi_autoconnect", return_value=True) as auto
+        ):
+            self.assertTrue(client.disable_registered_wifi_direct())
+        self.assertFalse(client.load_wifi_direct_registration().enabled)
+        auto.assert_called_once_with(self.registration, False)
+        down.assert_called_once_with(self.registration, strict=True)
+
+    def test_peer_is_matched_by_group_ssid_and_device_address(self):
+        outputs = {
+            ("p2p_peers", "discovered"): "11:22:33:44:55:66\n7a:46:d4:b5:8b:39\n",
+            ("p2p_peer", "11:22:33:44:55:66"): "oper_ssid=DIRECT-OTHER\noper_freq=5180",
+            ("p2p_peer", "7a:46:d4:b5:8b:39"): (
+                "oper_ssid=DIRECT-PD-PdaLink-ABC123\noper_freq=2462\ninterface_addr=7a:46:d4:b5:0b:39"),
+        }
+        calls = []
+
+        def control(_, *args):
+            calls.append(args)
+            if len(calls) == 1:
+                return client.CommandResult(255)
+            return client.CommandResult(0, outputs.get(args, "OK"))
+
+        with mock.patch.object(client, "wifi_direct_control", side_effect=control):
+            self.assertEqual(client.discover_wifi_direct_peer("wlp1s0", self.bundle.ssid),
+                             ("7a:46:d4:b5:8b:39", 2462))
+        self.assertEqual(calls[1][0], "p2p_find")
+        self.assertEqual(calls[-1], ("p2p_stop_find",))
+
+    def test_peer_without_operating_frequency_uses_exact_group_bss(self):
+        peer = "7a:46:d4:b5:8b:39"
+        outputs = {
+            ("p2p_peers", "discovered"): peer,
+            ("p2p_peer", peer): (
+                "oper_ssid=DIRECT-PD-PdaLink-ABC123\noper_freq=0\ninterface_addr=7a:46:d4:b5:0b:39"),
+            ("scan_results",): (
+                "00:00:00:00:00:01\t5180\t-50\t[WPA2-PSK][P2P]\tDIRECT-PD-PdaLink-ABC123\n"
+                "7a:46:d4:b5:0b:39\t2462\t-55\t[WPA2-PSK][P2P]\tDIRECT-PD-PdaLink-ABC123"),
+        }
+        with mock.patch.object(client, "wifi_direct_control",
+                               side_effect=lambda _, *args: client.CommandResult(0, outputs[args])):
+            self.assertEqual(client.discover_wifi_direct_peer("wlp1s0", self.bundle.ssid), (peer, 2462))
+
+    def test_native_join_configures_nm_before_group_add_psk_never_in_argv(self):
+        events = []
+        group = "/fi/w1/wpa_supplicant1/Interfaces/1/PersistentGroups/0"
+        peer = "7a:46:d4:b5:8b:39"
+
+        def nm(command, *args):
+            self.assertNotIn(self.bundle.password, " ".join(command))
+            if "up" in command:
+                self.assertIn(self.registration.uuid, command)
+                self.assertIn("p2p-dev-wlp1s0", command)
+                events.append("nm-up")
+            return client.CommandResult(0, peer + "\n")
+
+        def wpa(command, incoming, timeout):
+            self.assertNotIn(self.bundle.password, " ".join(command))
+            request = client.json.loads(incoming)
+            stage = request["operation"]
+            events.append(stage)
+            if stage == "prepare":
+                self.assertEqual(request["password"], self.bundle.password)
+                return client.CommandResult(0, group + "\n")
+            self.assertNotIn("password", request)
+            return client.CommandResult(0)
+
+        def device_state(device):
+            if "join" in events:
+                return 100
+            if "nm-up" in events:
+                events.append("nm-configuring")
+                return 50
+            return 30
+
+        with (
+            mock.patch.object(client, "authorized_wifi_command", side_effect=nm),
+            mock.patch.object(client, "wifi_direct_profile_device",
+                side_effect=lambda _uuid: "p2p-dev-wlp1s0" if "nm-up" in events else ""),
+            mock.patch.object(client, "wifi_device_active_uuid", return_value=""),
+            mock.patch.object(client, "wifi_direct_device_state", side_effect=device_state),
+            mock.patch.object(client, "wifi_direct_registered_link", side_effect=lambda _: "join" in events),
+            mock.patch.object(client, "run_command_with_input", side_effect=wpa)
+        ):
+            client.join_registered_wifi_direct(self.registration, peer_info=(peer, 2462))
+        self.assertEqual(events, ["prepare", "nm-up", "nm-configuring", "join", "remove"])
+
+    def test_native_join_failures_never_switch_managed_wifi(self):
+        with (
+            mock.patch.object(client, "wifi_direct_registered_link", return_value=False),
+            mock.patch.object(client, "join_native_wifi_direct", side_effect=client.WifiDirectError("setup/WPS")),
+            mock.patch.object(client, "deactivate_registered_wifi"),
+            mock.patch.object(client, "activate_connection_with_secret") as managed
+        ):
+            with self.assertRaisesRegex(client.WifiDirectError, "setup/WPS"):
+                client.join_registered_wifi_direct(self.registration)
+        managed.assert_not_called()
+
+    def test_qr_import_verifies_before_persisting_pac(self):
+        args = argparse.Namespace(uri=client.build_connection_uri(self.bundle), image="", camera=False,
+                                  iface=None, verify_timeout=1, no_connect=False, internet=True,
+                                  state_file=str(self.registration_path.parent / "proxy.json"))
+        events = []
+
+        def register(*_):
+            client.save_wifi_direct_registration(self.registration)
+            return self.registration
+
+        with (
+            mock.patch.object(client, "register_wifi_direct", side_effect=register),
+            mock.patch.object(client, "join_registered_wifi_direct",
+                side_effect=lambda *a: events.append("join")),
+            mock.patch.object(client, "verify_after_connect",
+                side_effect=lambda *a, **kw: events.append("verify") or 0) as verify,
+            mock.patch.object(client, "set_registered_wifi_autoconnect", return_value=True),
+            mock.patch.object(client, "enable_gnome_wifi_proxy",
+                side_effect=lambda **kw: events.append("pac")) as enable,
+            redirect_stdout(io.StringIO()) as output
+        ):
+            self.assertEqual(client.connection_import(args), 0)
+        self.assertEqual(events, ["join", "verify", "pac"])
+        self.assertTrue(verify.call_args.kwargs["require_https"])
+        self.assertFalse(enable.call_args.kwargs["disconnect_on_stop"])
+        self.assertNotIn(self.bundle.password, output.getvalue())
 
     def test_qr_import_never_applies_proxy_after_failed_verification(self):
-        bundle = client.ConnectionBundle('wifi-direct', 'DIRECT-PD-PdaLink-ABC123',
-                                        'wpa2-psk', 'dummy-password',
-                                        'http://192.168.49.1:8001', '192.168.49.1', 8001)
-        args = argparse.Namespace(uri=client.build_connection_uri(bundle), image='', camera=False,
+        args = argparse.Namespace(uri=client.build_connection_uri(self.bundle), image="", camera=False,
                                   iface=None, verify_timeout=1, no_connect=False, internet=True)
-        with mock.patch.object(client, 'prepare_wifi_direct_profile', return_value='pdalink-wifi-direct'), \
-                mock.patch.object(client, 'run_nmcli', return_value=0), \
-                mock.patch.object(client, 'verify_after_connect', return_value=1), \
-                mock.patch.object(client, 'enable_gnome_wifi_proxy') as enable, redirect_stdout(io.StringIO()):
+        with (
+            mock.patch.object(client, "connect_registered_wifi", return_value=(1, self.registration)),
+            mock.patch.object(client, "enable_gnome_wifi_proxy") as enable,
+            redirect_stdout(io.StringIO())
+        ):
             self.assertEqual(client.connection_import(args), 1)
-            enable.assert_not_called()
+        enable.assert_not_called()
+
+    def test_https_probe_disables_ambient_proxy_bypass_and_rejects_pac_only(self):
+        with (
+            mock.patch.object(client.shutil, "which", return_value="curl"),
+            mock.patch.object(client, "run_command",
+                return_value=client.CommandResult(0, "000 200 0.2")) as run
+        ):
+            self.assertFalse(client.check_wifi_proxy_https(self.bundle.host, self.bundle.port).ok)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[argv.index("--noproxy") + 1], "")
+        self.assertIn(self.bundle.proxy_url, argv)
+
+    def test_native_auto_desktop_proxy_records_registered_uuid_without_a_managed_ap(self):
+        state_path = self.registration_path.parent / "proxy.json"
+        args = argparse.Namespace(host=self.bundle.host, ports="8000", iface=self.registration.iface,
+                                  ssid_pattern="DIRECT-", ssid="", password=None, verify_timeout=1)
+        other_profile = client.replace(self.registration, uuid="04bb8ecc-3c09-4fd7-a030-dc890db2011b")
+        for previous, should_disconnect in ((None, True), (self.registration, False), (other_profile, True)):
+            with (
+                self.subTest(previous=previous),
+                mock.patch.object(client, "load_wifi_direct_registration",
+                                  side_effect=(previous, self.registration)),
+                mock.patch.object(client, "wifi_direct_registered_link", return_value=True),
+                mock.patch.object(client, "active_wifi_direct_network_from_nmcli", return_value=None),
+                mock.patch.object(client, "connect_auto", return_value=0),
+                mock.patch.object(client, "first_verified_pdalink_port", return_value=self.bundle.port) as verify,
+                mock.patch.object(client, "enable_gnome_wifi_proxy") as enable,
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(client.wifi_internet_start_locked(args, state_path), 0)
+            verify.assert_called_once_with(self.bundle.host, (self.bundle.port,))
+            self.assertEqual(enable.call_args.kwargs["profile_name"], self.registration.uuid)
+            self.assertEqual(enable.call_args.kwargs["disconnect_on_stop"], should_disconnect)
