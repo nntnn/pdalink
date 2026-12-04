@@ -571,13 +571,25 @@ fn set_default_route(luid: NET_LUID_LH, family: ADDRESS_FAMILY, disable: bool) -
         return Ok(());
     }
     row.DisableDefaultRoutes = disable;
+    // GetIpInterfaceEntry can report the IPv4 prefix length. SetIpInterfaceEntry
+    // requires zero in this field for IPv4, because it is applicable only to IPv6.
+    if family == AF_INET {
+        row.SitePrefixLength = 0;
+    }
     let status = unsafe { SetIpInterfaceEntry(&mut row) };
     if status == ERROR_ACCESS_DENIED {
         return Err(io::Error::other(
             "Run PdaLink as Administrator to protect the existing network from Wi-Fi default routes",
         ));
     }
-    wlan_result("SetIpInterfaceEntry", status.0)?;
+    wlan_result(
+        if family == AF_INET {
+            "SetIpInterfaceEntry IPv4"
+        } else {
+            "SetIpInterfaceEntry IPv6"
+        },
+        status.0,
+    )?;
     if ip_interface(luid, family)?.is_some_and(|updated| updated.DisableDefaultRoutes == disable) {
         Ok(())
     } else {

@@ -600,7 +600,9 @@ impl Job {
                     ));
                 }
                 proxy::recover(&journal).map_err(SessionError::permanent)?;
-                crate::wlan::recover(&wlan_journal).map_err(SessionError::permanent)?;
+                crate::wlan::recover(&wlan_journal).map_err(|error| {
+                    SessionError::retryable(format!("WLAN recovery pending ({error})"))
+                })?;
                 if child.is_cancelled() {
                     return Ok(());
                 }
