@@ -223,6 +223,7 @@ fn add_split_route(
     route.InterfaceIndex = interface;
     route.DestinationPrefix.Prefix = sockaddr(destination);
     route.DestinationPrefix.PrefixLength = 1;
+    route.SitePrefixLength = 0;
     route.NextHop = sockaddr(Ipv4Addr::UNSPECIFIED);
     route.Metric = 5;
     route.Protocol = MIB_IPPROTO_NETMGMT;
