@@ -16,6 +16,9 @@ Install on native Linux:
 For a fresh-machine walkthrough, including LLM-agent instructions and USB
 authorization branches, read `INSTALL.md`.
 
+To connect an iPhone, iPad, Android device, Windows PC, or Linux PC with just
+Wi-Fi and proxy settings, see [client-less setup](docs/CLIENTLESS.md).
+
 Wi-Fi Direct is the recommended Wi-Fi transport for Android 10+ hosts: its
 saved SSID/password survive restart and reboot. For one-time QR onboarding and
 automatic recovery, see [fixed Direct groups](docs/WIFI_DIRECT_FIXED_GROUP.md).
