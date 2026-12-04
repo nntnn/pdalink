@@ -4,15 +4,16 @@ use std::{
     time::Duration,
 };
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use pdalink_core::{Paths, RuntimeState, parse_connection_uri};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::{
-    daemon,
+    auto, daemon, network_manager,
     state::{self, PROXY_READY},
-    wifi::{DEFAULT_TEST_URL, DEFAULT_TIMEOUT, JoinOptions, Wifi, link_status, load_profile},
+    supplicant, system,
+    wifi::{DEFAULT_TEST_URL, JoinOptions, Wifi, link_status, load_profile},
 };
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -58,6 +59,10 @@ enum Command {
     },
     /// Serve client state on the session bus
     Daemon,
+    #[command(hide = true)]
+    WpaOperation,
+    #[command(hide = true)]
+    NmOperation,
 }
 
 #[derive(Args)]
@@ -106,6 +111,10 @@ enum WifiCommand {
     #[command(visible_alias = "connect")]
     Join(Join),
     Leave(Interface),
+    /// Enable automatic reconnection or immediately cancel and disconnect
+    AutoConnect {
+        value: AutoConnect,
+    },
     Status {
         #[command(flatten)]
         interface: Interface,
@@ -114,6 +123,12 @@ enum WifiCommand {
     },
     #[command(visible_alias = "curl-test")]
     Test(Probe),
+}
+
+#[derive(Clone, ValueEnum)]
+enum AutoConnect {
+    On,
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -135,8 +150,8 @@ struct Probe {
 
 #[derive(Subcommand)]
 enum SystemCommand {
-    /// Verify the connection before reporting the Phase A tunnel status
-    Start,
+    /// Start a foreground tunnel that follows the Rust client's connection
+    Start(system::StartOptions),
     /// Stop a Rust-owned system tunnel
     Stop,
     Status(Output),
@@ -161,9 +176,6 @@ async fn dispatch(command: Command, paths: Paths, cancel: &CancellationToken) ->
         Command::Status(output)
         | Command::Connection {
             command: Connection::Status(output),
-        }
-        | Command::System {
-            command: SystemCommand::Status(output),
         } => print_json(
             &state::public(&RuntimeState::load(&paths.state_file())?),
             output.json,
@@ -180,7 +192,8 @@ async fn dispatch(command: Command, paths: Paths, cancel: &CancellationToken) ->
                         iface: join.interface.iface.as_deref(),
                         timeout: join.verify_timeout,
                         cancel,
-                        persist: false,
+                        background: false,
+                        recycle_native_link: true,
                     },
                 )
                 .await?;
@@ -188,7 +201,33 @@ async fn dispatch(command: Command, paths: Paths, cancel: &CancellationToken) ->
         }
         Command::Wifi {
             command: WifiCommand::Leave(interface),
-        } => Wifi::lock(&paths)?.leave(interface.iface.as_deref()).await,
+        } => {
+            auto::set_enabled(&paths, false)?;
+            let wifi = Wifi::wait_for_lock(&paths, cancel).await?;
+            if !auto::enabled(&paths)? {
+                wifi.leave(interface.iface.as_deref()).await?;
+            }
+            Ok(())
+        }
+        Command::Wifi {
+            command:
+                WifiCommand::AutoConnect {
+                    value: AutoConnect::On,
+                },
+        } => auto::set_enabled(&paths, true),
+        Command::Wifi {
+            command:
+                WifiCommand::AutoConnect {
+                    value: AutoConnect::Off,
+                },
+        } => {
+            auto::set_enabled(&paths, false)?;
+            let wifi = Wifi::wait_for_lock(&paths, cancel).await?;
+            if !auto::enabled(&paths)? {
+                wifi.leave(None).await?;
+            }
+            Ok(())
+        }
         Command::Wifi {
             command: WifiCommand::Status { interface, output },
         } => {
@@ -208,23 +247,17 @@ async fn dispatch(command: Command, paths: Paths, cancel: &CancellationToken) ->
             Err(problem("proxy test failed"))
         }
         Command::System {
-            command: SystemCommand::Start,
-        } => {
-            let options = Probe {
-                url: DEFAULT_TEST_URL.into(),
-                verify_timeout: DEFAULT_TIMEOUT,
-                output: Output { json: false },
-            };
-            probe(&paths, options, cancel).await?;
-            Err(problem("system tunnel activation is deferred to Phase B"))
-        }
+            command: SystemCommand::Start(options),
+        } => system::start(&paths, options, cancel).await,
         Command::System {
             command: SystemCommand::Stop,
-        } => {
-            println!("No Rust-managed system tunnel is active.");
-            Ok(())
-        }
+        } => system::stop().await,
+        Command::System {
+            command: SystemCommand::Status(output),
+        } => print_json(&system::status().await?, output.json),
         Command::Daemon => daemon::run(paths, cancel).await,
+        Command::WpaOperation => supplicant::authorized_operation().await,
+        Command::NmOperation => network_manager::authorized_operation().await,
     }
 }
 
@@ -246,8 +279,9 @@ async fn import_connection(
     println!("Network: {:?}", profile.ssid);
     println!("Security: {}", profile.security.as_str());
     println!("Proxy: {}", profile.proxy.url());
+    wifi.save_profile(&profile).await?;
     if options.no_connect {
-        return wifi.save_profile(&profile);
+        return Ok(());
     }
     let status = wifi
         .join(
@@ -256,7 +290,8 @@ async fn import_connection(
                 iface: options.join.interface.iface.as_deref(),
                 timeout: options.join.verify_timeout,
                 cancel,
-                persist: true,
+                background: false,
+                recycle_native_link: true,
             },
         )
         .await?;

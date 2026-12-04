@@ -1,13 +1,13 @@
 use std::{sync::Arc, time::Duration};
 
 use pdalink_core::{Paths, RuntimeState, Transport};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use zbus::{fdo, object_server::SignalEmitter};
 
 use crate::{
     app::{Error, Result, problem},
-    state,
+    auto, state,
     wifi::{DEFAULT_TIMEOUT, JoinOptions, Wifi, load_profile},
 };
 
@@ -17,6 +17,7 @@ const OBJECT_PATH: &str = "/dev/pdalink/Client1";
 struct Supervisor {
     paths: Paths,
     cancel: CancellationToken,
+    wake: Arc<Notify>,
     actions: Arc<Mutex<()>>,
 }
 
@@ -32,31 +33,51 @@ impl Supervisor {
 
     fn connect_usb(&self) -> fdo::Result<()> {
         Err(fdo::Error::NotSupported(
-            "Rust USB supervision is deferred to Phase B".into(),
+            "Rust USB supervision is unavailable".into(),
         ))
     }
 
-    async fn connect_hotspot(&self) -> fdo::Result<()> {
+    fn connect_hotspot(&self) -> fdo::Result<()> {
         self.join(Some(Transport::LocalHotspot))
-            .await
             .map_err(action_failed)
     }
 
-    async fn disconnect(&self) -> fdo::Result<()> {
-        self.leave().await.map_err(action_failed)
+    fn disconnect(&self) -> fdo::Result<()> {
+        self.set_auto_connect(false)
     }
 
-    async fn retry(&self) -> fdo::Result<()> {
-        self.join(None).await.map_err(action_failed)
-    }
-
-    async fn set_auto_connect(&self, enabled: bool) -> fdo::Result<()> {
-        if enabled {
-            return Err(fdo::Error::NotSupported(
-                "Linux background auto-connect is deferred to Phase B".into(),
-            ));
+    fn retry(&self) -> fdo::Result<()> {
+        if auto::enabled(&self.paths).map_err(action_failed)? {
+            self.wake.notify_one();
+            Ok(())
+        } else {
+            self.join(None).map_err(action_failed)
         }
-        self.disconnect().await
+    }
+
+    fn set_auto_connect(&self, enabled: bool) -> fdo::Result<()> {
+        auto::set_enabled(&self.paths, enabled).map_err(action_failed)?;
+        self.wake.notify_one();
+        if !enabled {
+            let paths = self.paths.clone();
+            let actions = self.actions.clone();
+            let cancel = self.cancel.clone();
+            tokio::spawn(async move {
+                let _action = actions.lock().await;
+                let result = async {
+                    let wifi = Wifi::wait_for_lock(&paths, &cancel).await?;
+                    if !auto::enabled(&paths)? {
+                        wifi.leave(None).await?;
+                    }
+                    Ok::<(), Error>(())
+                }
+                .await;
+                if let Err(error) = result {
+                    eprintln!("Wi-Fi disconnect: {error}");
+                }
+            });
+        }
+        Ok(())
     }
 
     #[zbus(signal)]
@@ -64,42 +85,45 @@ impl Supervisor {
 }
 
 impl Supervisor {
-    async fn join(&self, transport: Option<Transport>) -> Result<()> {
-        let _action = self.actions.try_lock()?;
-        if self.cancel.is_cancelled() {
-            return Err(problem("the supervisor is shutting down"));
-        }
-        let wifi = Wifi::lock(&self.paths)?;
+    fn join(&self, transport: Option<Transport>) -> Result<()> {
         let profile = load_profile(&self.paths)?;
         if transport.is_some_and(|transport| transport != profile.transport) {
             return Err(problem("the saved profile is for a different transport"));
         }
-        wifi.join(
-            &profile,
-            JoinOptions {
-                iface: None,
-                timeout: DEFAULT_TIMEOUT,
-                cancel: &self.cancel,
-                persist: false,
-            },
-        )
-        .await?;
+        let action = self.actions.clone().try_lock_owned()?;
+        let paths = self.paths.clone();
+        let cancel = self.cancel.clone();
+        tokio::spawn(async move {
+            let _action = action;
+            let result = async {
+                Wifi::wait_for_lock(&paths, &cancel)
+                    .await?
+                    .join(
+                        &profile,
+                        JoinOptions {
+                            iface: None,
+                            timeout: DEFAULT_TIMEOUT,
+                            cancel: &cancel,
+                            background: false,
+                            recycle_native_link: true,
+                        },
+                    )
+                    .await
+            }
+            .await;
+            if let Err(error) = result {
+                eprintln!("Wi-Fi join: {error}");
+            }
+        });
         Ok(())
-    }
-
-    async fn leave(&self) -> Result<()> {
-        let _action = self.actions.try_lock()?;
-        if self.cancel.is_cancelled() {
-            return Err(problem("the supervisor is shutting down"));
-        }
-        Wifi::lock(&self.paths)?.leave(None).await
     }
 }
 
 fn status(paths: &Paths) -> Result<String> {
-    Ok(serde_json::to_string(&state::public(&RuntimeState::load(
-        &paths.state_file(),
-    )?))?)
+    Ok(serde_json::to_string(&state::gtk(
+        &RuntimeState::load(&paths.state_file())?,
+        auto::enabled(paths)?,
+    ))?)
 }
 
 fn action_failed(error: Error) -> fdo::Error {
@@ -108,12 +132,14 @@ fn action_failed(error: Error) -> fdo::Error {
 
 pub async fn run(paths: Paths, cancel: &CancellationToken) -> Result<()> {
     let actions = Arc::new(Mutex::new(()));
+    let wake = Arc::new(Notify::new());
     let bus = zbus::connection::Builder::session()?
         .serve_at(
             OBJECT_PATH,
             Supervisor {
                 paths: paths.clone(),
                 cancel: cancel.clone(),
+                wake: Arc::clone(&wake),
                 actions: Arc::clone(&actions),
             },
         )?
@@ -137,14 +163,16 @@ pub async fn run(paths: Paths, cancel: &CancellationToken) -> Result<()> {
         .interface::<_, Supervisor>(OBJECT_PATH)
         .await?;
     let mut previous = status(&paths)?;
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    let mut interval = tokio::time::interval(Duration::from_millis(200));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let worker = auto::supervise(&paths, cancel, &wake);
+    tokio::pin!(worker);
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => {
+            result = &mut worker => {
                 let _finished = actions.lock().await;
-                return Ok(());
-            },
+                return result;
+            }
             _ = interval.tick() => {
                 let current = status(&paths)?;
                 if current != previous {

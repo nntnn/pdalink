@@ -1,13 +1,21 @@
 #[cfg(target_os = "linux")]
 mod app;
 #[cfg(target_os = "linux")]
+mod auto;
+#[cfg(target_os = "linux")]
 mod daemon;
 #[cfg(target_os = "linux")]
 mod network_manager;
 #[cfg(target_os = "linux")]
+mod privileged;
+#[cfg(target_os = "linux")]
+mod radio;
+#[cfg(target_os = "linux")]
 mod state;
 #[cfg(target_os = "linux")]
 mod supplicant;
+#[cfg(target_os = "linux")]
+mod system;
 #[cfg(target_os = "linux")]
 mod wifi;
 
