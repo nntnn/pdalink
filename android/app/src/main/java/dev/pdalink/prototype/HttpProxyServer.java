@@ -590,11 +590,12 @@ final class HttpProxyServer implements Closeable {
 
     private void writePac(OutputStream output, boolean includeBody, Request request) throws IOException {
         String endpoint = pacProxyEndpoint(request);
-        String host = pacProxyHost(endpoint);
-        String pac = "function FindProxyForURL(url, host) {\n"
-                + "  if (host == \"" + jsString(host) + "\") return \"DIRECT\";\n"
-                + "  return \"PROXY " + jsString(endpoint) + "; DIRECT\";\n"
-                + "}\n";
+        String pac = ProxyActions.MODE_WIFI_DIRECT.equals(transport)
+                ? wifiDirectPac(endpoint)
+                : "function FindProxyForURL(url, host) {\n"
+                        + "  if (host == \"" + jsString(pacProxyHost(endpoint)) + "\") return \"DIRECT\";\n"
+                        + "  return \"PROXY " + jsString(endpoint) + "; DIRECT\";\n"
+                        + "}\n";
         byte[] body = pac.getBytes(StandardCharsets.UTF_8);
         output.write(("HTTP/1.1 200 OK\r\n"
                 + "Content-Type: application/x-ns-proxy-autoconfig\r\n"
@@ -604,6 +605,27 @@ final class HttpProxyServer implements Closeable {
             output.write(body);
         }
         output.flush();
+    }
+
+    private String wifiDirectPac(String endpoint) {
+        // Classify names and address literals without client-side DNS lookups.
+        return "function FindProxyForURL(url, host) {\n"
+                + "  host = host.toLowerCase().replace(/\\.$/, '').replace(/^\\[|\\]$/g, '');\n"
+                + "  if (host == \"" + jsString(pacProxyHost(endpoint)) + "\"\n"
+                + "      || (host.indexOf('.') < 0 && host.indexOf(':') < 0)\n"
+                + "      || /\\.(localhost|local|lan|home\\.arpa)$/.test(host) || host == 'home.arpa') {\n"
+                + "    return 'DIRECT';\n"
+                + "  }\n"
+                + "  if (/^(\\d{1,3}\\.){3}\\d{1,3}$/.test(host)\n"
+                + "      && /^(10\\.|127\\.|169\\.254\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|192\\.168\\.)/.test(host)) {\n"
+                + "    return 'DIRECT';\n"
+                + "  }\n"
+                + "  if (/^(f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):/.test(host)\n"
+                + "      || /^(0*:)*:0*1$|^(0*:){7}0*1$/.test(host)) {\n"
+                + "    return 'DIRECT';\n"
+                + "  }\n"
+                + "  return \"PROXY " + jsString(endpoint) + "\";\n"
+                + "}\n";
     }
 
     private void writeResponse(OutputStream output, int code, String reason, String bodyText) throws IOException {
