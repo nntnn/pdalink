@@ -59,9 +59,10 @@ across client reboot and is not the supported connect-once entry point.
 2. Use `./tools/pdalink.sh wifi status` to check the link, TCP listener,
    HTTPS result, and upstream reachability. Add `--internet` when importing
    to apply the verified PAC to GNOME.
-3. Run `./tools/pdalink.sh watch run --transport wifi-direct --no-system-service`
-   for automatic reconnection. Use `./tools/pdalink.sh wifi disconnect` to
-   stop reconnecting and disconnect the saved profile.
+3. Turn on Auto Connect in the Linux desktop client, or run
+   `./tools/pdalink.sh watch run --transport wifi-direct --no-system-service`.
+   Turn Auto Connect off or use `./tools/pdalink.sh wifi disconnect` to cancel
+   retries and disconnect the saved profile.
 
 Native P2P needs NetworkManager, wpa_supplicant with `wpa_cli`, `iw`, `curl`,
 and Python D-Bus bindings (on Debian and Ubuntu, `python3-dbus`). Use a Python
@@ -76,18 +77,23 @@ For manual password entry, use `wifi connect --ask-password` or
 
 The native connection uses a NetworkManager `wifi-p2p` profile on
 `p2p-dev-<iface>`. Once NetworkManager is configuring that profile,
-wpa_supplicant joins using the stored credential. This preserves ordinary Wi-Fi
-and allows safe autoconnect. The managed fallback is available when the radio
-lacks concurrent P2P-client support and replaces the current Wi-Fi connection.
-The Direct profile never supplies a default route or DNS. On reconnection the
-watcher checks HTTPS before reporting success. Applications need to reopen any
-TCP streams interrupted by an outage.
+wpa_supplicant joins using the stored credential. This preserves ordinary Wi-Fi.
+The managed fallback scans for the registered network while connected to
+ordinary Wi-Fi, switches for an attempted join and restores the prior network
+if the link or proxy fails. The Direct profile never supplies a default route
+or DNS. The watcher uses the exact registered SSID and credential and checks
+the group owner address when available. It retries until disabled, spacing
+scans about 45 seconds apart after the first minute of a long outage.
+A successful HTTPS request ends the retry sequence. Applications need to
+reopen any TCP streams interrupted by an outage.
 
 ## Optional Linux system tunnel
 
 QR import still prepares the saved local-only Wi-Fi link. It does not enable
 system routing. `./tools/pdalink.sh wifi tunnel start|stop|status` explicitly
-controls the shared IPv4 TCP/DNS tunnel lifecycle without USB. Update the
+controls the IPv4 TCP/DNS tunnel lifecycle without USB. The tunnel watcher
+parks its routes and DNS on link or proxy loss, leaving ordinary routing in
+effect, and restarts the adapter after a verified HTTPS request. Update the
 installed root helper before using this path.
 
 The built-in Linux adapter resolves the non-loopback proxy's upstream device
@@ -100,26 +106,23 @@ upstream route; loopback USB remains unbound. The state records the selected
 device. An old remote-proxy state without binding is reported as UNBOUND.
 External adapters must supply their own equivalent loop protection.
 
-Watcher failover is explicitly opt-in with `--wifi-direct-failover` or
-`PDALINK_WIFI_DIRECT_FAILOVER=1`, alongside the existing
-`auto_connect=on_trusted_connect` policy. A trusted authorized USB device and
-working forwarded PAC take priority. If that path cannot be prepared/probed,
-the watcher accepts only a Wi-Fi Direct route and the canonical phone PAC.
-When USB is unavailable, the watcher retries the registered Direct profile with
-bounded backoff. Activate the profile once through Connection Import on a new
-host. Without a registration the watcher uses the existing saved-profile
-compatibility path. Use `--wifi-direct-join never` or
-`PDALINK_WIFI_DIRECT_JOIN=never` for passive failover. Watcher status reports
-the join attempt and the HTTPS result.
+With Auto Connect enabled, a trusted authorized USB device and working
+forwarded PAC take priority in the desktop watcher. If USB is unavailable,
+the watcher verifies the PAC and HTTPS on the registered Direct profile.
+Use `--wifi-direct-failover` or `PDALINK_WIFI_DIRECT_FAILOVER=1` to route
+system traffic when the desktop watcher switches to Direct. On a new host,
+use Connection Import before starting the watcher. Use
+`--wifi-direct-join never` or `PDALINK_WIFI_DIRECT_JOIN=never` for passive
+failover, which verifies an already-connected registered profile. Watcher
+status reports the link and HTTPS result.
 
 Return to USB requires 20 seconds of observed continuous health and 30 seconds
 since selecting Direct. Startup, restart and resume reset USB health evidence.
 An unavailable Direct link allows immediate recovery to healthy USB. Switching
 stops only a watcher-owned tunnel via the existing service/root helper, then
 starts the new proxy; failed cleanup prevents switching. Status and internet
-health report/probe the selected endpoint. Egress failure alone does not switch
-transports because both share the phone's cellular path. Existing TCP streams
-are not migrated. Root DNS policy and the active Tailscale compatibility hook
+health report/probe the selected endpoint. Applications need to reopen TCP
+streams after a transport switch. Root DNS policy and the active Tailscale compatibility hook
 apply equally to both transports.
 
 Windows retains its automatic WLAN profile and owned `/32` route. Wintun also

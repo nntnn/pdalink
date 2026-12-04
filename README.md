@@ -99,14 +99,18 @@ desktops, configure proxy-aware apps using the endpoint reported by the CLI.
 ```
 
 `wifi status` reports the Direct link, TCP listener, HTTPS through the proxy,
-and upstream reachability. The watcher retries a registered connection with
-bounded backoff. Stop it or disconnect the registered profile to cancel
-retries. The Direct link uses local IPv4 addresses without becoming the
-default route or DNS provider.
+and upstream reachability. Turn on Auto Connect in the Linux desktop client,
+or use the standalone watcher above. The watcher retries the registered
+network for as long as automatic connection is on, with scans spaced about
+45 seconds apart after the first minute of a long outage. Turn Auto Connect
+off or run `wifi disconnect` to cancel retries. The Direct link uses local
+IPv4 addresses without becoming the default route or DNS provider.
 
 With concurrent managed Wi-Fi and P2P-client support, the laptop keeps its
 existing Wi-Fi connection. When the radio lacks that combination, a managed
 join replaces the current Wi-Fi connection and the CLI warns before switching.
+While the phone is away, the watcher restores the previous Wi-Fi and scans
+without leaving it.
 See [Linux registration and recovery](docs/WIFI_DIRECT_FIXED_GROUP.md).
 
 For Linux IPv4 TCP/DNS system traffic, join the saved Direct profile and run:
@@ -117,13 +121,14 @@ For Linux IPv4 TCP/DNS system traffic, join the saved Direct profile and run:
 ./tools/pdalink.sh wifi tunnel stop
 ```
 
-Refresh the installed root helper after updating this checkout. Non-loopback
-proxy sockets bind to the verified upstream interface, so a lost Wi-Fi route
-cannot send them back into the TUN. The watcher can optionally prefer healthy
-USB and fall back to Direct with `watch run --wifi-direct-failover` or
-`PDALINK_WIFI_DIRECT_FAILOVER=1`; this is off by default. Returning from Direct
-requires 20 seconds of continuous USB health and a 30 second Direct dwell.
-While USB is unavailable, the watcher can rejoin a registered Direct profile.
+Refresh the installed root helper after updating this checkout. The tunnel
+watcher removes its TUN routes and DNS while the phone is away and restores
+the tunnel after verifying HTTPS through the phone. Non-loopback proxy
+sockets bind to the verified upstream interface. The desktop watcher prefers
+healthy USB and uses the registered Direct proxy when USB is unavailable.
+To use the system tunnel on both paths, run `watch run --wifi-direct-failover`
+or set `PDALINK_WIFI_DIRECT_FAILOVER=1`. Returning from healthy Direct requires
+20 seconds of continuous USB health and a 30 second Direct dwell.
 Use `--wifi-direct-join never` or `PDALINK_WIFI_DIRECT_JOIN=never` for passive
 failover. See [auto-rejoin details](docs/WIFI_DIRECT_FIXED_GROUP.md).
 See [client device tests](docs/CLIENT_DEVICE_TESTS.md) for setup, transport
@@ -249,8 +254,8 @@ still show a "no internet" notification for the Direct SSID because that SSID is
 only the local phone link; it is harmless as long as `wifi status` shows the
 route to `192.168.49.1` on the Wi-Fi interface.
 
-QR-imported Direct profiles enable autoconnect with unlimited retries and disable
-IPv6 on that local link. Start/stop and band changes retain host credentials.
+The watcher handles automatic rejoin for QR-imported Direct profiles, which
+disable IPv6 on the local link. Start/stop and band changes retain host credentials.
 After an explicit credential rotation, import the new Connection QR on each client.
 
 The cross-platform host contract and native helper status are tracked in
