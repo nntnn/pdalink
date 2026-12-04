@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use pdalink_core::{ConnectionProfile, Security};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_INVALID_STATE, ERROR_NOT_FOUND,
-    ERROR_NOT_SUPPORTED, HANDLE,
+    ERROR_ACCESS_DENIED, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
+    ERROR_INVALID_STATE, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, HANDLE,
 };
 use windows::Win32::NetworkManagement::{
     IpHelper::*,
@@ -279,7 +279,7 @@ fn cleanup(
         ]
         .contains(&interface_state(client, interface)?);
     if own_connection || pending {
-        wlan_result("WlanDisconnect", unsafe {
+        wlan_interface_result("WlanDisconnect", unsafe {
             WlanDisconnect(client.0, interface, None)
         })?;
     }
@@ -287,7 +287,7 @@ fn cleanup(
     if code == ERROR_NOT_FOUND.0 {
         Ok(())
     } else {
-        wlan_result("WlanDeleteProfile", code)
+        wlan_interface_result("WlanDeleteProfile", code)
     }
 }
 
@@ -295,7 +295,7 @@ fn profile_exists(client: &WlanHandle, interface: &GUID, profile: &[u16]) -> io:
     let mut pointer = ptr::null_mut::<WLAN_PROFILE_INFO_LIST>();
     let status = unsafe { WlanGetProfileList(client.0, interface, None, &mut pointer) };
     let _memory = WlanMemory(pointer.cast());
-    wlan_result("WlanGetProfileList", status)?;
+    wlan_interface_result("WlanGetProfileList", status)?;
     if pointer.is_null() {
         return Err(io::Error::other("Invalid WLAN profile list"));
     }
@@ -324,7 +324,7 @@ fn current_connection(
     if status == ERROR_INVALID_STATE.0 {
         return Ok(Some(false));
     }
-    wlan_result("WlanQueryInterface", status)?;
+    wlan_interface_result("WlanQueryInterface", status)?;
     if data.0.is_null() || (len as usize) < size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
         return Err(io::Error::other("Invalid WLAN connection information"));
     }
@@ -343,7 +343,7 @@ fn profile_matches(wide: &[u16], profile: &[u16]) -> bool {
 
 fn interface_state(client: &WlanHandle, interface: &GUID) -> io::Result<WLAN_INTERFACE_STATE> {
     let (status, len, data) = query_interface(client, interface, wlan_intf_opcode_interface_state);
-    wlan_result("WlanQueryInterface", status)?;
+    wlan_interface_result("WlanQueryInterface", status)?;
     if data.0.is_null() || (len as usize) < size_of::<WLAN_INTERFACE_STATE>() {
         return Err(io::Error::other("Invalid WLAN adapter state"));
     }
@@ -494,6 +494,25 @@ impl Drop for WlanMemory {
     }
 }
 
+fn wlan_interface_result(operation: &str, status: u32) -> io::Result<()> {
+    if [
+        ERROR_DEVICE_NOT_CONNECTED.0,
+        ERROR_FILE_NOT_FOUND.0,
+        ERROR_INVALID_PARAMETER.0,
+        ERROR_NOT_FOUND.0,
+    ]
+    .contains(&status)
+    {
+        // Windows can return ERROR_INVALID_PARAMETER for a WLAN GUID while
+        // its adapter is disabled. The caller constructed these arguments.
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("{operation} failed ({status}); Wi-Fi adapter may be unavailable"),
+        ));
+    }
+    wlan_result(operation, status)
+}
+
 fn wlan_result(operation: &str, status: u32) -> io::Result<()> {
     if status == 0 {
         Ok(())
@@ -565,8 +584,12 @@ fn ip_interface(
 }
 
 fn set_default_route(luid: NET_LUID_LH, family: ADDRESS_FAMILY, disable: bool) -> io::Result<()> {
-    let mut row = ip_interface(luid, family)?
-        .ok_or_else(|| io::Error::other("Wi-Fi route settings are unavailable"))?;
+    let mut row = ip_interface(luid, family)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Wi-Fi route settings are unavailable",
+        )
+    })?;
     if row.DisableDefaultRoutes == disable {
         return Ok(());
     }
@@ -601,7 +624,7 @@ fn set_default_route(luid: NET_LUID_LH, family: ADDRESS_FAMILY, disable: bool) -
 
 fn interface_luid(interface: &GUID) -> io::Result<NET_LUID_LH> {
     let mut luid = NET_LUID_LH::default();
-    wlan_result("ConvertInterfaceGuidToLuid", unsafe {
+    wlan_interface_result("ConvertInterfaceGuidToLuid", unsafe {
         ConvertInterfaceGuidToLuid(interface, &mut luid).0
     })?;
     Ok(luid)
@@ -610,7 +633,7 @@ fn interface_luid(interface: &GUID) -> io::Result<NET_LUID_LH> {
 fn interface_alias(interface: &GUID) -> io::Result<String> {
     let mut alias = [0; IF_MAX_STRING_SIZE as usize + 1];
     let luid = interface_luid(interface)?;
-    wlan_result("ConvertInterfaceLuidToAlias", unsafe {
+    wlan_interface_result("ConvertInterfaceLuidToAlias", unsafe {
         ConvertInterfaceLuidToAlias(&luid, &mut alias).0
     })?;
     let end = alias

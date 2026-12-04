@@ -131,10 +131,10 @@ pub struct Watchdog {
 }
 
 impl Watchdog {
-    pub fn start() -> io::Result<Self> {
+    pub fn start(instance: &str) -> io::Result<Self> {
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         let mut child = Command::new(env::current_exe()?)
-            .arg("--watchdog")
+            .args(["--watchdog", instance])
             .creation_flags(DETACHED_PROCESS)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -164,32 +164,58 @@ impl Watchdog {
     }
 }
 
-pub fn watchdog() -> io::Result<()> {
+pub fn watchdog(instance: &str) -> io::Result<()> {
     let paths = AppPaths::discover()?;
     io::stdout().write_all(&[1])?;
     io::stdout().flush()?;
     let _ = io::copy(&mut io::stdin(), &mut io::sink());
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let lock = loop {
-        match paths.lock() {
-            Ok(lock) => break lock,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                // A replacement tray recovers the journal before becoming active.
-                if Instant::now() >= deadline {
-                    return Ok(());
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut published = String::new();
+    loop {
+        let lock_deadline = Instant::now() + Duration::from_secs(3);
+        let lock = loop {
+            match paths.lock() {
+                Ok(lock) => break lock,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // A new controller owns this instance while it holds the lock.
+                    if Instant::now() >= lock_deadline {
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(50));
                 }
-                thread::sleep(Duration::from_millis(50));
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
+        };
+        let status = File::open(&paths.status)
+            .ok()
+            .and_then(|file| serde_json::from_reader::<_, Status>(file).ok());
+        if status.is_some_and(|status| status.instance != instance) {
+            return Ok(());
         }
-    };
-    let result = paths.recover();
-    let detail = result
-        .as_ref()
-        .err()
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "Recovered".to_owned());
-    replace(&paths.recovery, detail.as_bytes())?;
-    drop(lock);
-    result
+
+        // Restore WinINET even if the WLAN adapter is temporarily unavailable.
+        let proxy = crate::proxy::recover(&paths.journal);
+        let wlan = crate::wlan::recover(&paths.wlan_journal);
+        let retry = wlan
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+            && Instant::now() < deadline;
+        let result = proxy.and(wlan);
+        let detail = match result.as_ref() {
+            Ok(()) => "Recovered".to_owned(),
+            Err(error) if retry => format!("Recovery pending ({error})"),
+            Err(error) => error.to_string(),
+        };
+        if detail != published {
+            replace(&paths.recovery, detail.as_bytes())?;
+            published = detail;
+        }
+        drop(lock);
+        if !retry {
+            return result;
+        }
+        // A re-enabled adapter may take a moment to appear to WLAN and IP Helper.
+        thread::sleep(Duration::from_secs(1));
+    }
 }

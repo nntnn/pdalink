@@ -36,7 +36,10 @@ pub fn run(args: &[OsString]) -> AppResult<()> {
     let paths = AppPaths::discover()?;
     match args {
         [] => run_tray(paths),
-        [command] if command == "--watchdog" => Ok(runtime::watchdog()?),
+        [command, instance] if command == "--watchdog" => {
+            let instance = instance.to_str().ok_or_else(|| io::Error::other("Invalid recovery instance"))?;
+            Ok(runtime::watchdog(instance)?)
+        }
         [command] if command == "import-stdin" => {
             let _lock = paths.lock()?;
             Ok(profile::save(&paths.profile, &profile::from_stdin()?)?)
@@ -100,7 +103,7 @@ fn run_headless(paths: AppPaths, mut options: &[OsString]) -> AppResult<()> {
     if controller.profile.is_none() {
         return Err(io::Error::other("Import a connection before starting PdaLink").into());
     }
-    let mut watch = Watchdog::start()?;
+    let mut watch = Watchdog::start(&controller.instance)?;
     controller.request_connect();
     let deadline = duration.map(|duration| Instant::now() + duration);
     loop {
@@ -120,7 +123,7 @@ fn run_headless(paths: AppPaths, mut options: &[OsString]) -> AppResult<()> {
 fn run_tray(paths: AppPaths) -> AppResult<()> {
     let _lock = paths.lock()?;
     let mut controller = Controller::new(paths, None, false)?;
-    let mut watch = Watchdog::start()?;
+    let mut watch = Watchdog::start(&controller.instance)?;
     let tray = Tray::new()?;
     let mut shown = String::new();
     let mut was_live = false;
@@ -700,13 +703,35 @@ async fn run_session(
     if !state.ready() {
         return Err(SessionError::retryable(health_status(&state)));
     }
+    if use_tun {
+        update(
+            &publisher,
+            "Wintun · HTTPS verified, checking the Direct route",
+            false,
+        );
+    }
     assert_direct_route(wlan, address)?;
     if cancel.is_cancelled() {
         return Ok(());
     }
 
     if use_tun {
-        let tunnel = Tunnel::start(address, wlan.index()).map_err(SessionError::permanent)?;
+        let Some(tunnel) = Tunnel::start(address, wlan.index(), cancel, |phase| {
+            update(&publisher, phase, false);
+        })
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotConnected {
+                SessionError::retryable(error)
+            } else {
+                SessionError::permanent(error)
+            }
+        })?
+        else {
+            return Ok(());
+        };
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
         update(
             &publisher,
             format!("Wintun active · {}", health_status(&state)),

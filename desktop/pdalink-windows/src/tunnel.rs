@@ -1,14 +1,17 @@
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pdalink_tun::RouteDnsGuard;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use tun::AbstractDevice;
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, WIN32_ERROR};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, FreeLibrary, HMODULE, WIN32_ERROR,
+};
 use windows::Win32::NetworkManagement::IpHelper::{
     CreateIpForwardEntry2, DeleteIpForwardEntry2, GetBestRoute, InitializeIpForwardEntry,
     MIB_IPFORWARD_ROW2, MIB_IPFORWARDROW,
@@ -17,9 +20,13 @@ use windows::Win32::Networking::WinSock::{
     AF_INET, IN_ADDR, IN_ADDR_0, MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_INET,
 };
 use windows::Win32::System::Com::{CoCreateGuid, CoTaskMemFree};
+use windows::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 
 const MTU: u16 = 1500;
+const RING_CAPACITY: u32 = 4 * 1024 * 1024;
 const ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 255, 254, 2);
 const DNS: Ipv4Addr = Ipv4Addr::new(10, 255, 254, 1);
 const SPLIT_DEFAULTS: [Ipv4Addr; 2] = [Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(128, 0, 0, 0)];
@@ -30,8 +37,23 @@ pub struct Tunnel {
 }
 
 impl Tunnel {
-    pub fn start(proxy: Ipv4Addr, wifi_index: u32) -> io::Result<Self> {
+    pub fn start(
+        proxy: Ipv4Addr,
+        wifi_index: u32,
+        cancel: &CancellationToken,
+        mut progress: impl FnMut(&'static str),
+    ) -> io::Result<Option<Self>> {
+        progress("Wintun · verifying the installed DLL");
         let dll = verified_wintun_dll()?;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        progress("Wintun · loading the verified DLL");
+        let library = LoadedWintun::open(&dll)?;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+
         let guid = unsafe { CoCreateGuid() }.map_err(io::Error::other)?;
         let mut config = tun::Configuration::default();
         config
@@ -39,6 +61,7 @@ impl Tunnel {
             .address(ADDRESS)
             .netmask(Ipv4Addr::new(255, 255, 255, 252))
             .mtu(MTU)
+            .ring_capacity(RING_CAPACITY)
             .metric(5)
             .up()
             .platform_config(|platform| {
@@ -46,21 +69,43 @@ impl Tunnel {
                 platform.dns_servers(&[DNS.into()]);
                 platform.device_guid(guid.to_u128());
             });
-        let device = tun::create_as_async(&config).map_err(|error| {
-            io::Error::other(format!(
-                "Cannot configure Wintun. Use an elevated PdaLink process ({error})"
-            ))
+        progress("Wintun · creating the adapter and packet ring");
+        let device = tun::create(&config).map_err(|error| {
+            io::Error::other(format!("Creating the Wintun adapter failed ({error})"))
+        })?;
+        drop(library);
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        progress("Wintun · attaching the packet reader and writer");
+        let device = tun::AsyncDevice::new(device).map_err(|error| {
+            io::Error::other(format!("Attaching Wintun packet I/O failed ({error})"))
         })?;
         let interface = device.tun_index().map_err(io::Error::other)? as u32;
-        if interface == wifi_index || interface == 0 || route_interface(proxy)? != wifi_index {
+        if interface == wifi_index || interface == 0 {
             return Err(io::Error::other(
-                "The Android proxy route did not select the Wi-Fi adapter",
+                "Windows returned an invalid Wintun interface index",
             ));
         }
+        if route_interface(proxy)? != wifi_index {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "The Android proxy route no longer selects the Wi-Fi adapter",
+            ));
+        }
+        progress("Wintun · installing the IPv4 routes");
         let mut network = RouteDnsGuard::default();
         for destination in SPLIT_DEFAULTS {
-            add_split_route(&mut network, interface, destination)?;
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            add_split_route(&mut network, interface, destination).map_err(|error| {
+                io::Error::other(format!(
+                    "Installing Wintun route {destination}/1 failed ({error})"
+                ))
+            })?;
         }
+        progress("Wintun · verifying the IPv4 routes");
         if route_interface(proxy)? != wifi_index
             || route_interface(DNS)? != interface
             || route_interface(Ipv4Addr::new(1, 1, 1, 1))? != interface
@@ -70,7 +115,7 @@ impl Tunnel {
                 "Wintun routes did not select the expected interfaces",
             ));
         }
-        Ok(Self { network, device })
+        Ok(Some(Self { network, device }))
     }
 
     pub async fn run(self, proxy: SocketAddrV4, cancel: &CancellationToken) -> io::Result<()> {
@@ -78,6 +123,31 @@ impl Tunnel {
             .await
             .map(|_| ())
             .map_err(io::Error::other)
+    }
+}
+
+struct LoadedWintun(HMODULE);
+
+impl LoadedWintun {
+    fn open(path: &Path) -> io::Result<Self> {
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        // The path is absolute and verified against the pinned official binary.
+        // Keep the loader reference until tun has opened the same DLL for its adapter.
+        unsafe {
+            LoadLibraryExW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                None,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        }
+        .map(Self)
+        .map_err(|error| io::Error::other(format!("Loading the Wintun DLL failed ({error})")))
+    }
+}
+
+impl Drop for LoadedWintun {
+    fn drop(&mut self) {
+        let _ = unsafe { FreeLibrary(self.0) };
     }
 }
 
