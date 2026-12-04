@@ -94,9 +94,9 @@ class AndroidWifiGroupContractTest(unittest.TestCase):
     def test_busy_recovery_does_not_remove_unknown_group(self):
         recovery = self.service[
             self.service.index("private void recoverBusyP2pGroup()")
-            :self.service.index("private void retryCreateGroupOnce()")
+            :self.service.index("private boolean canRecoverWifiGroup()")
         ]
-        self.assertIn("retryBusyGroupWithoutRemoval", recovery)
+        self.assertIn("scheduleWifiGroupRecovery()", recovery)
         self.assertNotIn("removeGroup(", recovery)
 
     def test_normal_start_uses_an_autonomous_group_even_with_a_remembered_peer(self):
@@ -136,7 +136,7 @@ class AndroidWifiGroupContractTest(unittest.TestCase):
         ]
         self.assertIn("wifiNativePeerReconnectEnabled = false", stop)
 
-    def test_client_drop_recovery_waits_before_recreating_an_owned_group(self):
+    def test_last_client_recheck_keeps_an_existing_owned_group(self):
         self.assertIn(
             "WIFI_DIRECT_CLIENT_DROP_RECOVERY_DELAY_MS = 45000L",
             self.service,
@@ -156,7 +156,29 @@ class AndroidWifiGroupContractTest(unittest.TestCase):
             :self.service.index("private void cancelWifiDirectClientDropRecovery")
         ]
         self.assertIn("WIFI_DIRECT_CLIENT_DROP_RECOVERY_DELAY_MS", recovery)
-        self.assertNotIn("!wifiNativePeerReconnectEnabled", recovery)
+        self.assertIn("requestGroupInfo()", recovery)
+        self.assertNotIn("recreateWifiDirectGroup", recovery)
+
+    def test_missing_group_starts_bounded_retries_without_periodic_polling(self):
+        recovery = self.service[
+            self.service.index("private boolean canRecoverWifiGroup()")
+            :self.service.index("private void requestGroupInfo()")
+        ]
+        self.assertIn("wifiDirectEnabled && !localHotspotEnabled && wifiP2pAvailable", recovery)
+        self.assertIn("wifiGroupRecoveryAttempt >= WIFI_DIRECT_GROUP_RECOVERY_DELAYS_MS.length",
+                      recovery)
+        self.assertIn("wifiGroupRecoveryAttempt++", recovery)
+        self.assertIn("removeCallbacks(wifiGroupRecovery)", recovery)
+        self.assertNotIn("groupWatchdog", self.service)
+
+        publication = self.service[
+            self.service.index("private void publishGroupInfo")
+            :self.service.index("private void clearLostWifiGroup()")
+        ]
+        missing = publication[publication.index("if (group == null)"):
+                              publication.index("if (!isOwnedWifiGroup(group))")]
+        self.assertIn("clearLostWifiGroup()", missing)
+        self.assertIn("scheduleWifiGroupRecovery()", missing)
 
 
 if __name__ == "__main__":
