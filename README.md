@@ -74,35 +74,40 @@ network, the fastest end-to-end check is:
 ./tools/e2e_smoke.sh
 ```
 
-The wrapper exposes the same Wi-Fi Direct flow without calling the Python
-helper directly:
+### Register a Linux host over Wi-Fi Direct
+
+Start Wi-Fi Direct in the Android app and open its Connection QR. On a Linux
+host prepared for native Wi-Fi Direct, run one of these commands from
+the checkout to import the connection, join the group, and verify HTTPS
+through the phone's proxy.
 
 ```bash
-./tools/pdalink.sh wifi start-android
-./tools/pdalink.sh wifi scan
-./tools/pdalink.sh wifi connect --password 'password-shown-in-android'
+./tools/pdalink.sh connection import --camera
+./tools/pdalink.sh connection import --image /path/to/connection-qr.png
+./tools/pdalink.sh connection import
+```
+
+For the last command, paste the copied URI on standard input. The URI carries
+the Wi-Fi password. Keep it out of shell arguments, terminal transcripts, and
+shared logs. Append `--internet` to apply the verified PAC to GNOME. On other
+desktops, configure proxy-aware apps using the endpoint reported by the CLI.
+
+```bash
 ./tools/pdalink.sh wifi status
-./tools/pdalink.sh wifi test
-./tools/pdalink.sh wifi stop-android
+./tools/pdalink.sh watch run --transport wifi-direct --no-system-service
+./tools/pdalink.sh wifi disconnect
 ```
 
-On Linux desktops using NetworkManager and GNOME, one managed command can join
-the Direct group and apply the PdaLink PAC for proxy-aware desktop apps:
+`wifi status` reports the Direct link, TCP listener, HTTPS through the proxy,
+and upstream reachability. The watcher retries a registered connection with
+bounded backoff. Stop it or disconnect the registered profile to cancel
+retries. The Direct link uses local IPv4 addresses without becoming the
+default route or DNS provider.
 
-```bash
-./tools/pdalink.sh wifi internet start --password 'password-shown-in-android'
-./tools/pdalink.sh wifi internet status
-./tools/pdalink.sh wifi internet test
-./tools/pdalink.sh wifi internet stop
-```
-
-`wifi internet start` verifies the Direct route and PAC before changing GNOME
-settings. It saves the previous effective proxy values in a user-private state
-file and restores them on `stop`. If the proxy is changed by another tool while
-PdaLink is active, normal stop refuses to overwrite that newer setting; use
-`--force` only for deliberate snapshot recovery. Pass `--keep-wifi` to restore
-the proxy without disconnecting a Direct connection created by the command.
-Non-GNOME desktops can continue to use `wifi env --probe`.
+With concurrent managed Wi-Fi and P2P-client support, the laptop keeps its
+existing Wi-Fi connection. When the radio lacks that combination, a managed
+join replaces the current Wi-Fi connection and the CLI warns before switching.
+See [Linux registration and recovery](docs/WIFI_DIRECT_FIXED_GROUP.md).
 
 For Linux IPv4 TCP/DNS system traffic, join the saved Direct profile and run:
 
@@ -118,18 +123,16 @@ cannot send them back into the TUN. The watcher can optionally prefer healthy
 USB and fall back to Direct with `watch run --wifi-direct-failover` or
 `PDALINK_WIFI_DIRECT_FAILOVER=1`; this is off by default. Returning from Direct
 requires 20 seconds of continuous USB health and a 30 second Direct dwell.
-While USB is unavailable, the watcher automatically rejoins the imported
-`pdalink-wifi-direct` NetworkManager profile if Direct is not ready. This can
-switch the laptop Wi-Fi away from another network, including a saved network
-with higher autoconnect priority. Disable rejoining with
-`--wifi-direct-join never` or `PDALINK_WIFI_DIRECT_JOIN=never` to keep passive
+While USB is unavailable, the watcher can rejoin a registered Direct profile.
+Use `--wifi-direct-join never` or `PDALINK_WIFI_DIRECT_JOIN=never` for passive
 failover. See [auto-rejoin details](docs/WIFI_DIRECT_FIXED_GROUP.md).
 See [client device tests](docs/CLIENT_DEVICE_TESTS.md) for setup, transport
 selection, outage recovery, Windows Wintun, and Android Always-on VPN checks.
 
 Starting Wi-Fi Direct is additive: the Android USB proxy remains on
 `127.0.0.1:8000` for existing ADB forwards while the Direct proxy listens on
-`192.168.49.1:8001`. `wifi stop-android` removes only the Direct group and
+the group owner's assigned address at port `8001` (typically
+`192.168.49.1:8001`). `wifi stop-android` removes only the Direct group and
 listener; it does not stop the USB proxy. Use the app's `Stop all` action or the
 full Android `STOP` action only when both transports should stop.
 

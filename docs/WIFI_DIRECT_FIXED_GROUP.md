@@ -44,16 +44,44 @@ See [network requests](https://developer.android.com/develop/connectivity/wifi/w
 and [Always-on VPN](https://developer.android.com/develop/connectivity/vpn#always-on).
 Do not enable lockdown: the proxy process must use the physical Wi-Fi network.
 
-Linux imported Direct profiles opt in to NetworkManager autoconnect with unlimited
-retries and retain the PSK in the OS credential store. They never supply default
-routes or DNS. GNOME PAC is a persistent optional import action; other desktops
-need their own proxy configuration. Reconnect restores new TCP connections;
-existing streams interrupted by an outage are not resumable. USB remains separate.
-
 Windows onboarding uses the existing QR script and persistent WinINET PAC,
 with an automatic WLAN profile. This provides reboot recovery for proxy-aware
 apps without a background PdaLink process. Experimental Wintun remains manual
 across client reboot and is not the supported connect-once entry point.
+
+## Linux registration and recovery
+
+1. Start Wi-Fi Direct in the Android app and open the Connection QR. On the
+   laptop, run `./tools/pdalink.sh connection import --camera` to scan it, use
+   `connection import --image PATH` to read a QR image, or run
+   `connection import` and paste the copied URI on standard input. The import
+   joins the link and verifies an HTTPS request through the proxy.
+2. Use `./tools/pdalink.sh wifi status` to check the link, TCP listener,
+   HTTPS result, and upstream reachability. Add `--internet` when importing
+   to apply the verified PAC to GNOME.
+3. Run `./tools/pdalink.sh watch run --transport wifi-direct --no-system-service`
+   for automatic reconnection. Use `./tools/pdalink.sh wifi disconnect` to
+   stop reconnecting and disconnect the saved profile.
+
+Native P2P needs NetworkManager, wpa_supplicant with `wpa_cli`, `iw`, `curl`,
+and Python D-Bus bindings (on Debian and Ubuntu, `python3-dbus`). Use a Python
+interpreter that can import the bindings. The session needs permission to
+create and activate NetworkManager profiles and use the wpa_supplicant
+control socket and system D-Bus API. On a host that restricts those operations,
+ask its administrator to configure the required access.
+The QR URI is a credential. Supply it through a QR scanner, image, or standard
+input and avoid recording it. Use a private directory for any saved QR image.
+For manual password entry, use `wifi connect --ask-password` or
+`wifi connect --password-stdin`.
+
+The native connection uses a NetworkManager `wifi-p2p` profile on
+`p2p-dev-<iface>`. Once NetworkManager is configuring that profile,
+wpa_supplicant joins using the stored credential. This preserves ordinary Wi-Fi
+and allows safe autoconnect. The managed fallback is available when the radio
+lacks concurrent P2P-client support and replaces the current Wi-Fi connection.
+The Direct profile never supplies a default route or DNS. On reconnection the
+watcher checks HTTPS before reporting success. Applications need to reopen any
+TCP streams interrupted by an outage.
 
 ## Optional Linux system tunnel
 
@@ -77,21 +105,12 @@ Watcher failover is explicitly opt-in with `--wifi-direct-failover` or
 `auto_connect=on_trusted_connect` policy. A trusted authorized USB device and
 working forwarded PAC take priority. If that path cannot be prepared/probed,
 the watcher accepts only a Wi-Fi Direct route and the canonical phone PAC.
-By default, when USB is unavailable and Direct is not ready, the watcher
-activates the already imported `pdalink-wifi-direct` NetworkManager profile.
-This switches the laptop Wi-Fi away from other networks, even a saved WLAN
-with higher autoconnect priority. It does not create a missing profile; that
-condition is logged once. Activation has a 25 second command timeout, with
-retries after 15, 30, 60 and then at most every 120 seconds. An existing
-activation gets time to settle; a stuck authentication attempt can be retried.
-An activated Direct profile is left alone. Direct readiness or healthy USB
-resets the retry backoff, and healthy USB prevents Wi-Fi changes.
-
-Use `--wifi-direct-join never` or `PDALINK_WIFI_DIRECT_JOIN=never` to restore
-passive failover; the default policy is `always`. Status reports the latest
-join result as `health-direct_join` (`ok`, `failed`, `missing`, or `backoff`)
-while recovery is pending. The Direct PAC check is an identity sanity check,
-not cryptographic authentication.
+When USB is unavailable, the watcher retries the registered Direct profile with
+bounded backoff. Activate the profile once through Connection Import on a new
+host. Without a registration the watcher uses the existing saved-profile
+compatibility path. Use `--wifi-direct-join never` or
+`PDALINK_WIFI_DIRECT_JOIN=never` for passive failover. Watcher status reports
+the join attempt and the HTTPS result.
 
 Return to USB requires 20 seconds of observed continuous health and 30 seconds
 since selecting Direct. Startup, restart and resume reset USB health evidence.
@@ -175,8 +194,8 @@ Unit tests do not load JNI, but a usable client APK must include these libraries
    without `--internet` and set the desktop PAC to
    `http://192.168.49.1:8001/proxy.pac` once. Test using
    `./tools/pdalink.sh wifi internet test` on GNOME. Inspect the imported profile
-   in NetworkManager: autoconnect yes, retries 0, no default route/DHCP DNS,
-   IPv6 disabled. Ensure another connection still owns any physical default.
+   in NetworkManager. Verify native autoconnect, no Direct default route or
+   DHCP DNS, and disabled IPv6 on the Direct link. Ensure another connection still owns any physical default.
 3. On Windows 10 and 11, run once in the user's PowerShell:
    `powershell -ExecutionPolicy Bypass -File .\tools\windows_connection_qr.ps1 -Camera`.
    Install Python/OpenCV first if camera decoding is needed, or place the URI
