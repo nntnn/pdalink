@@ -316,6 +316,8 @@ class PdaLinkWatcher:
         self.direct_https_after = 0.0
         self.direct_pac_failures = 0
         self.direct_retry = DirectRetry()
+        self.direct_home_restore_requested = False
+        self.direct_home_restore_until: float | None = None
         self.direct_retry_owner: int | None = None
         self.wake_event = threading.Event()
         self.selected_serial = ""
@@ -499,7 +501,7 @@ class PdaLinkWatcher:
                 try:
                     direct = pdalink_lite.load_wifi_direct_registration()
                     if direct and direct.enabled and not self.config.dry_run:
-                        pdalink_lite.disable_registered_wifi_direct()
+                        pdalink_lite.disable_registered_wifi_direct(wait_for_restore=False)
                 except (OSError, pdalink_lite.WifiDirectError) as exc:
                     if self.config.transport == "wifi-direct":
                         return False, str(exc)
@@ -915,6 +917,24 @@ class PdaLinkWatcher:
         self.direct_pac_failures = 0
         self.direct_autoconnect_verified = False
         self.direct_retry = DirectRetry()
+        self.direct_home_restore_requested = False
+        self.direct_home_restore_until = None
+
+    def wait_for_managed_home(self, registration: pdalink_lite.WifiDirectRegistration) -> bool:
+        requested = pdalink_lite.deactivate_registered_wifi(
+            registration, strict=True, restore=not self.direct_home_restore_requested, wait_for_restore=False)
+        # A saved profile may be unavailable. Ask once before scanning, and
+        # wait only while NetworkManager has an ordinary Wi-Fi activation in progress.
+        if requested:
+            self.direct_home_restore_requested = True
+            self.direct_home_restore_until = self.boot_clock() + 15.0
+            return True
+        if not pdalink_lite.wifi_device_activating(registration.iface):
+            return False
+        now = self.boot_clock()
+        if self.direct_home_restore_until is None:
+            self.direct_home_restore_until = now + 15.0
+        return now < self.direct_home_restore_until
 
     def switch_proxy(self, target: str, *, manage_service: bool = True) -> bool:
         if target == self.active_proxy_url:
@@ -988,9 +1008,10 @@ class PdaLinkWatcher:
                     return 1  # Import or another watcher owns the activation.
                 try:
                     pdalink_lite.check_wifi_direct_cancelled(cancelled)
-                    if not registration.native:
-                        pdalink_lite.deactivate_registered_wifi(registration, strict=True)
-                    pdalink_lite.join_registered_wifi_direct(registration, cancelled)
+                    if not registration.native and self.wait_for_managed_home(registration):
+                        return 1
+                    self.direct_home_restore_until = None
+                    pdalink_lite.join_registered_wifi_direct(registration, cancelled, wait_for_restore=False)
                     registration = pdalink_lite.current_wifi_direct_registration(registration) or registration
                 finally:
                     os.close(lock)
@@ -1041,7 +1062,10 @@ class PdaLinkWatcher:
                 else:
                     try:
                         if not cancelled():
-                            pdalink_lite.deactivate_registered_wifi(registration)
+                            requested = pdalink_lite.deactivate_registered_wifi(registration, wait_for_restore=False)
+                            if restore_managed and requested:
+                                self.direct_home_restore_requested = True
+                                self.direct_home_restore_until = self.boot_clock() + 15.0
                             self.direct_pac_failures = 0
                     finally:
                         os.close(lock)
@@ -1051,6 +1075,8 @@ class PdaLinkWatcher:
 
         self.direct_join_health = "ok"
         self.direct_retry = DirectRetry()
+        self.direct_home_restore_requested = False
+        self.direct_home_restore_until = None
         ok, error = self.start_service(require_owned=True) if use_system_service else (True, "")
         if cancelled():
             if use_system_service:

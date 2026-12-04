@@ -1162,8 +1162,13 @@ def set_registered_wifi_autoconnect(registration: WifiDirectRegistration, enable
     return result.returncode == 0
 
 
+def wifi_device_activating(iface: str) -> bool:
+    return 40 <= wifi_direct_device_state(iface) < 100
+
+
 def deactivate_registered_wifi(registration: WifiDirectRegistration, *, restore: bool = True,
-                               strict: bool = False) -> None:
+                               strict: bool = False, wait_for_restore: bool = True) -> bool:
+    """Disconnect this profile and report whether ordinary Wi-Fi restoration was requested."""
     def is_active() -> bool | None:
         result = run_command(["nmcli", "-t", "-f", "UUID", "connection", "show", "--active"], 3.0)
         return None if result.returncode else registration.uuid in result.stdout.splitlines()
@@ -1182,12 +1187,18 @@ def deactivate_registered_wifi(registration: WifiDirectRegistration, *, restore:
                 if active is None:
                     raise WifiDirectError("Could not verify the registered Wi-Fi Direct profile was disconnected")
                 raise WifiDirectError("Could not disconnect the registered Wi-Fi Direct profile")
-            return
-    if restore and registration.previous_uuid and not wifi_device_active_uuid(registration.iface):
-        result = authorized_wifi_command(["nmcli", "--wait", "15", "connection", "up", "uuid",
-                                         registration.previous_uuid, "ifname", registration.iface], 17.0)
-        if strict and result.returncode:
-            raise WifiDirectError("Could not restore the previous Wi-Fi profile")
+            return False
+    if not restore or not registration.previous_uuid or wifi_device_active_uuid(registration.iface):
+        return False
+    if not wait_for_restore and wifi_device_activating(registration.iface):
+        return False  # NetworkManager is already restoring Wi-Fi.
+    wait = "15" if wait_for_restore else "0"
+    timeout = 17.0 if wait_for_restore else 5.0
+    result = authorized_wifi_command(["nmcli", "--wait", wait, "connection", "up", "uuid",
+                                     registration.previous_uuid, "ifname", registration.iface], timeout)
+    if strict and wait_for_restore and result.returncode:
+        raise WifiDirectError("Could not restore the previous Wi-Fi profile")
+    return result.returncode == 0
 
 
 def join_native_wifi_direct(registration: WifiDirectRegistration, cancelled, peer_info=None) -> None:
@@ -1310,7 +1321,8 @@ def remember_registered_wifi_home(registration: WifiDirectRegistration) -> WifiD
         os.close(lock)
 
 
-def join_registered_wifi_direct(registration: WifiDirectRegistration, cancelled=None, peer_info=None) -> None:
+def join_registered_wifi_direct(registration: WifiDirectRegistration, cancelled=None, peer_info=None,
+                               *, wait_for_restore: bool = True) -> None:
     check_wifi_direct_cancelled(cancelled)
     if wifi_direct_registered_link(registration):
         return
@@ -1341,7 +1353,7 @@ def join_registered_wifi_direct(registration: WifiDirectRegistration, cancelled=
         joined = True
     finally:
         if not joined:
-            deactivate_registered_wifi(registration)
+            deactivate_registered_wifi(registration, wait_for_restore=wait_for_restore)
 
 
 def register_wifi_direct(bundle: ConnectionBundle, iface: str | None) -> WifiDirectRegistration:
@@ -1453,7 +1465,7 @@ def enable_registered_wifi_direct() -> bool:
         os.close(lock)
 
 
-def disable_registered_wifi_direct() -> bool:
+def disable_registered_wifi_direct(*, wait_for_restore: bool = True) -> bool:
     lock = wifi_direct_lock("state")
     try:
         registration = load_wifi_direct_registration()
@@ -1473,7 +1485,7 @@ def disable_registered_wifi_direct() -> bool:
             if current is None or current.uuid != registration.uuid or current.enabled:
                 return True
             autoconnect_disabled = set_registered_wifi_autoconnect(registration, False)
-            deactivate_registered_wifi(registration, strict=True)
+            deactivate_registered_wifi(registration, strict=True, wait_for_restore=wait_for_restore)
             if not autoconnect_disabled:
                 raise WifiDirectError("Could not disable NetworkManager autoconnect for the registered profile")
             return True

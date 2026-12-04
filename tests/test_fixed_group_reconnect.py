@@ -99,7 +99,7 @@ class FixedGroupReconnectTest(unittest.TestCase):
             self.assertTrue(client.disable_registered_wifi_direct())
         self.assertFalse(client.load_wifi_direct_registration().enabled)
         auto.assert_called_once_with(self.registration, False)
-        down.assert_called_once_with(self.registration, strict=True)
+        down.assert_called_once_with(self.registration, strict=True, wait_for_restore=True)
 
     def test_disconnect_retries_as_root_if_registered_uuid_stays_active(self):
         profile_uuid = self.registration.uuid
@@ -127,6 +127,36 @@ class FixedGroupReconnectTest(unittest.TestCase):
         with mock.patch.object(client, "run_command", return_value=inactive) as run:
             client.deactivate_registered_wifi(self.registration, strict=True)
         run.assert_called_once_with(show, 3.0)
+
+    def test_managed_disconnect_can_queue_home_without_waiting_for_dhcp(self):
+        home = "04bb8ecc-3c09-4fd7-a030-dc890db2011b"
+        registration = client.replace(self.registration, native=False, previous_uuid=home)
+        for wait, timeout in (("0", 5.0), ("15", 17.0)):
+            with (
+                self.subTest(wait=wait),
+                mock.patch.object(client, "run_command", return_value=client.CommandResult(0)),
+                mock.patch.object(client, "wifi_device_active_uuid", return_value=""),
+                mock.patch.object(client, "wifi_device_activating", return_value=False),
+                mock.patch.object(client, "authorized_wifi_command", return_value=client.CommandResult(0)) as command,
+            ):
+                self.assertTrue(client.deactivate_registered_wifi(registration, strict=True, wait_for_restore=wait != "0"))
+                command.assert_called_once_with(
+                    ["nmcli", "--wait", wait, "connection", "up", "uuid", home, "ifname", registration.iface],
+                    timeout,
+                )
+
+    def test_missing_home_does_not_block_managed_watcher(self):
+        registration = client.replace(self.registration, native=False,
+                                      previous_uuid="04bb8ecc-3c09-4fd7-a030-dc890db2011b")
+        with (
+            mock.patch.object(client, "run_command", return_value=client.CommandResult(0)),
+            mock.patch.object(client, "wifi_device_active_uuid", return_value=""),
+            mock.patch.object(client, "wifi_device_activating", return_value=False),
+            mock.patch.object(client, "authorized_wifi_command", return_value=client.CommandResult(1)),
+        ):
+            self.assertFalse(client.deactivate_registered_wifi(registration, strict=True, wait_for_restore=False))
+            with self.assertRaisesRegex(client.WifiDirectError, "Could not restore"):
+                client.deactivate_registered_wifi(registration, strict=True)
 
     def test_peer_is_matched_by_group_ssid_and_device_address(self):
         outputs = {
