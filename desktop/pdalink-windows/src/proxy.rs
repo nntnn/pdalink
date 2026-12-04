@@ -135,21 +135,11 @@ impl Snapshot {
             return Err(io::Error::other("WinINET restore state is too large"));
         }
         let snapshot: Self = serde_json::from_reader(file.take(LIMIT))?;
-        let valid_pac = String::from_utf16(&snapshot.applied.pac)
-            .ok()
-            .and_then(|url| {
-                let endpoint = url
-                    .strip_suffix("/proxy.pac")?
-                    .parse::<ProxyEndpoint>()
-                    .ok()?;
-                Some(endpoint.address().ip().is_private() && endpoint.pac_url() == url)
-            })
-            .unwrap_or(false);
         if snapshot.owner != OWNER
             || snapshot.version != 1
             || snapshot.applied.flags != PAC_FLAGS
             || snapshot.before.pac.contains(&0)
-            || !valid_pac
+            || snapshot.applied.endpoint().is_none()
         {
             return Err(io::Error::other("Invalid WinINET restore state"));
         }
@@ -170,6 +160,15 @@ struct Settings {
 }
 
 impl Settings {
+    fn endpoint(&self) -> Option<ProxyEndpoint> {
+        let url = String::from_utf16(&self.pac).ok()?;
+        let endpoint = url
+            .strip_suffix("/proxy.pac")?
+            .parse::<ProxyEndpoint>()
+            .ok()?;
+        (endpoint.address().ip().is_private() && endpoint.pac_url() == url).then_some(endpoint)
+    }
+
     fn query() -> io::Result<Self> {
         let mut options = [
             INTERNET_PER_CONN_OPTIONW {
@@ -265,5 +264,102 @@ impl Drop for GlobalString {
             // Microsoft documents GlobalFree for strings allocated by this query.
             let _ = unsafe { GlobalFree(Some(HGLOBAL(self.0.0.cast()))) };
         }
+    }
+}
+
+pub fn check_https(journal: &Path) -> io::Result<u32> {
+    let snapshot = Snapshot::read(journal)?;
+    if Settings::query()? != snapshot.applied {
+        return Err(io::Error::other(
+            "WinINET is not using the PdaLink PAC settings",
+        ));
+    }
+    let session = InternetHandle::new(unsafe {
+        InternetOpenW(
+            windows::core::w!("PdaLink WinINET probe"),
+            INTERNET_OPEN_TYPE_PRECONFIG.0,
+            windows::core::PCWSTR::null(),
+            windows::core::PCWSTR::null(),
+            0,
+        )
+    })?;
+    let timeout: u32 = 8_000;
+    for option in [
+        INTERNET_OPTION_CONNECT_TIMEOUT,
+        INTERNET_OPTION_SEND_TIMEOUT,
+        INTERNET_OPTION_RECEIVE_TIMEOUT,
+    ] {
+        unsafe {
+            InternetSetOptionW(
+                Some(session.0),
+                option,
+                Some((&raw const timeout).cast()),
+                size_of::<u32>() as u32,
+            )
+        }
+        .map_err(io::Error::other)?;
+    }
+    let request = InternetHandle::new(unsafe {
+        InternetOpenUrlW(
+            session.0,
+            windows::core::w!("https://example.com/"),
+            None,
+            INTERNET_FLAG_RELOAD
+                | INTERNET_FLAG_NO_CACHE_WRITE
+                | INTERNET_FLAG_NO_AUTO_REDIRECT
+                | INTERNET_FLAG_NO_COOKIES
+                | INTERNET_FLAG_NO_UI,
+            None,
+        )
+    })?;
+    let mut code: u32 = 0;
+    let mut size = size_of::<u32>() as u32;
+    unsafe {
+        HttpQueryInfoW(
+            request.0,
+            HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
+            Some((&raw mut code).cast()),
+            &mut size,
+            None,
+        )
+    }
+    .map_err(io::Error::other)?;
+    if !(200..400).contains(&code) {
+        return Err(io::Error::other(format!("WinINET HTTPS returned {code}")));
+    }
+    let mut flags = 0_u32;
+    let mut size = size_of::<u32>() as u32;
+    unsafe {
+        InternetQueryOptionW(
+            Some(request.0),
+            INTERNET_OPTION_REQUEST_FLAGS,
+            Some((&raw mut flags).cast()),
+            &mut size,
+        )
+    }
+    .map_err(io::Error::other)?;
+    if flags & INTERNET_REQFLAG_VIA_PROXY == 0 || flags & INTERNET_REQFLAG_FROM_CACHE != 0 {
+        return Err(io::Error::other(
+            "WinINET did not make a network request through the PAC proxy",
+        ));
+    }
+    Ok(code)
+}
+
+struct InternetHandle(*mut std::ffi::c_void);
+
+impl InternetHandle {
+    fn new(handle: *mut std::ffi::c_void) -> io::Result<Self> {
+        if handle.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(handle))
+        }
+    }
+}
+
+impl Drop for InternetHandle {
+    fn drop(&mut self) {
+        let _ = unsafe { InternetCloseHandle(self.0) };
     }
 }

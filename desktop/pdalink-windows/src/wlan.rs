@@ -1,14 +1,27 @@
 use std::ffi::c_void;
 use std::fmt::Write as _;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use pdalink_core::{ConnectionProfile, Security};
-use windows::Win32::Foundation::{ERROR_INVALID_STATE, ERROR_NOT_FOUND, HANDLE};
-use windows::Win32::NetworkManagement::{IpHelper::*, Ndis::NET_LUID_LH, WiFi::*};
+use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_INVALID_STATE, ERROR_NOT_FOUND,
+    ERROR_NOT_SUPPORTED, HANDLE,
+};
+use windows::Win32::NetworkManagement::{
+    IpHelper::*,
+    Ndis::{IF_MAX_STRING_SIZE, NET_LUID_LH},
+    WiFi::*,
+};
+use windows::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6};
 use windows::Win32::System::Com::CoCreateGuid;
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::core::{GUID, PCWSTR};
 use zeroize::Zeroizing;
 
@@ -18,11 +31,15 @@ pub struct WlanSession {
     index: u32,
     profile_name: Vec<u16>,
     ssid: Vec<u8>,
+    notification: Box<WlanNotification>,
+    journal: PathBuf,
+    address: Ipv4Addr,
     profile_installed: bool,
+    routes: DefaultRoutes,
 }
 
 impl WlanSession {
-    pub fn start(profile: &ConnectionProfile) -> io::Result<Self> {
+    pub fn start(profile: &ConnectionProfile, journal: &Path) -> io::Result<Self> {
         let client = WlanHandle::open()?;
         let interface = client.select_interface()?;
         let index = interface_index(&interface)?;
@@ -30,15 +47,48 @@ impl WlanSession {
         for byte in profile.ssid.bytes() {
             write!(ssid_hex, "{byte:02x}").expect("writing to String cannot fail");
         }
-        // CoCreateGuid needs no caller-supplied memory or COM initialization.
         let instance = unsafe { CoCreateGuid() }.map_err(io::Error::other)?;
-        let name = format!("PdaLink-Rust-{ssid_hex}-{:032x}", instance.to_u128());
+        let name = format!("PdaLink-Rust-{:032x}", instance.to_u128());
         let xml = profile_xml(profile, &name, &ssid_hex);
+        let profile_name: Vec<_> = name.encode_utf16().chain([0]).collect();
+        let snapshot = WlanSnapshot {
+            interface: interface.to_u128().to_string(),
+            name,
+            ssid: profile.ssid.clone(),
+            address: *profile.proxy.address().ip(),
+            routes: DefaultRoutes::capture(&interface)?,
+        };
+        let mut record = tempfile::NamedTempFile::new_in(
+            journal
+                .parent()
+                .ok_or_else(|| io::Error::other("Invalid WLAN state path"))?,
+        )?;
+        serde_json::to_writer(&mut record, &snapshot)?;
+        record.as_file().sync_all()?;
+        record.persist_noclobber(journal)?;
+        let session = Self {
+            client,
+            interface,
+            index,
+            notification: Box::new(WlanNotification {
+                interface,
+                profile_name: profile_name.clone(),
+                connected: AtomicBool::new(false),
+                pending: AtomicBool::new(false),
+                reason: AtomicU32::new(0),
+            }),
+            profile_name,
+            ssid: profile.ssid.as_bytes().to_vec(),
+            journal: journal.to_owned(),
+            address: snapshot.address,
+            profile_installed: true,
+            routes: snapshot.routes,
+        };
         let mut reason = 0;
         // WlanSetProfile copies and protects the per-user profile key before returning.
         let code = unsafe {
             WlanSetProfile(
-                client.0,
+                session.client.0,
                 &interface,
                 WLAN_PROFILE_USER,
                 PCWSTR(xml.as_ptr()),
@@ -54,96 +104,91 @@ impl WlanSession {
                 "WlanSetProfile failed ({code}, reason {reason})"
             )));
         }
-
-        let session = Self {
-            client,
-            interface,
-            index,
-            profile_name: name.encode_utf16().chain([0]).collect(),
-            ssid: profile.ssid.as_bytes().to_vec(),
-            profile_installed: true,
-        };
+        // ACM reports this explicitly requested connection. The callback uses a
+        // boxed context that outlives the WLAN handle.
+        wlan_result("WlanRegisterNotification", unsafe {
+            WlanRegisterNotification(
+                session.client.0,
+                WLAN_NOTIFICATION_SOURCE_ACM,
+                false,
+                Some(wlan_notification),
+                Some((&*session.notification as *const WlanNotification).cast()),
+                None,
+                None,
+            )
+        })?;
+        session.routes.set(&interface, true)?;
+        verify_default_routes(&interface)?;
         let params = WLAN_CONNECTION_PARAMETERS {
             wlanConnectionMode: wlan_connection_mode_profile,
             strProfile: PCWSTR(session.profile_name.as_ptr()),
             dot11BssType: dot11_BSS_type_infrastructure,
             ..Default::default()
         };
-        // The session owns the NUL-terminated profile name and all call arguments.
-        wlan_result("WlanConnect", unsafe {
-            WlanConnect(session.client.0, &session.interface, &params, None)
-        })?;
+        let status = unsafe { WlanConnect(session.client.0, &session.interface, &params, None) };
+        if status == ERROR_INVALID_PARAMETER.0 {
+            let mut process_session = 0;
+            if unsafe { ProcessIdToSessionId(std::process::id(), &mut process_session) }.is_ok()
+                && process_session == 0
+            {
+                return Err(io::Error::other(
+                    "WlanConnect failed (87) in Session 0. Start PdaLink in the signed-in Windows desktop session",
+                ));
+            }
+            let profile_visible =
+                profile_exists(&session.client, &session.interface, &session.profile_name)
+                    .map_or("unknown", |exists| if exists { "yes" } else { "no" });
+            return Err(io::Error::other(format!(
+                "WlanConnect failed (87) in session {process_session}, saved profile visible: {profile_visible}",
+            )));
+        }
+        wlan_result("WlanConnect", status)?;
         Ok(session)
     }
 
+    pub fn failure_reason(&self) -> Option<u32> {
+        let reason = self.notification.reason.load(Ordering::Acquire);
+        (reason != WLAN_REASON_CODE_SUCCESS).then_some(reason)
+    }
+
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
     pub fn associated(&self) -> io::Result<bool> {
-        let mut len = 0;
-        let mut pointer = ptr::null_mut();
-        // The OS allocates the response and supplies its size and ownership to us.
-        let status = unsafe {
-            WlanQueryInterface(
-                self.client.0,
-                &self.interface,
-                wlan_intf_opcode_current_connection,
-                None,
-                &mut len,
-                &mut pointer,
-                None,
-            )
-        };
-        let data = WlanMemory(pointer);
-        if status == ERROR_INVALID_STATE.0 {
-            return Ok(false);
+        match current_connection(
+            &self.client,
+            &self.interface,
+            &self.profile_name,
+            &self.ssid,
+        )? {
+            Some(result) => Ok(result),
+            None => Ok(self.notification.connected.load(Ordering::Acquire)),
         }
-        wlan_result("WlanQueryInterface", status)?;
-        if data.0.is_null() || (len as usize) < size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
-            return Err(io::Error::other("Invalid WLAN connection information"));
-        }
-        // The successful current-connection query returned this documented structure.
-        let attrs = unsafe { &*data.0.cast::<WLAN_CONNECTION_ATTRIBUTES>() };
-        let ssid = &attrs.wlanAssociationAttributes.dot11Ssid;
-        let current_profile = attrs
-            .strProfileName
-            .split_inclusive(|character| *character == 0)
-            .next()
-            .unwrap_or_default();
-        Ok(attrs.isState == wlan_interface_state_connected
-            && current_profile == self.profile_name
-            && ssid.ucSSID.get(..ssid.uSSIDLength as usize) == Some(self.ssid.as_slice()))
     }
 
     pub fn has_direct_route(&self, endpoint: Ipv4Addr) -> io::Result<bool> {
-        let mut route = MIB_IPFORWARDROW::default();
-        // GetBestRoute interprets the destination as an IPv4 address in network byte order.
-        wlan_result("GetBestRoute", unsafe {
-            GetBestRoute(u32::from_ne_bytes(endpoint.octets()), None, &mut route)
-        })?;
-        Ok(route.dwForwardIfIndex == self.index && route.dwForwardNextHop == 0)
+        verify_default_routes(&self.interface)?;
+        has_direct_route(self.index, endpoint)
     }
 
     pub fn stop(&mut self) -> io::Result<()> {
-        if !self.profile_installed {
-            return Ok(());
-        }
-        if self.associated()? {
-            // The current connection matched this session's profile and SSID.
-            wlan_result("WlanDisconnect", unsafe {
-                WlanDisconnect(self.client.0, &self.interface, None)
-            })?;
-        }
-        // Drop only the profile this session installed on its selected interface.
-        let code = unsafe {
-            WlanDeleteProfile(
-                self.client.0,
+        if self.profile_installed {
+            let own_connection = self.notification.connected.load(Ordering::Acquire);
+            cleanup(
+                &self.client,
                 &self.interface,
-                PCWSTR(self.profile_name.as_ptr()),
-                None,
-            )
-        };
-        if code == 0 || code == ERROR_NOT_FOUND.0 {
+                &self.profile_name,
+                &self.ssid,
+                self.address,
+                (
+                    own_connection,
+                    self.notification.pending.load(Ordering::Acquire),
+                ),
+            )?;
+            self.routes.set(&self.interface, false)?;
+            fs::remove_file(&self.journal)?;
             self.profile_installed = false;
-        } else {
-            wlan_result("WlanDeleteProfile", code)?;
         }
         Ok(())
     }
@@ -152,6 +197,240 @@ impl WlanSession {
 impl Drop for WlanSession {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WlanSnapshot {
+    interface: String,
+    name: String,
+    ssid: String,
+    address: Ipv4Addr,
+    #[serde(default)]
+    routes: DefaultRoutes,
+}
+
+pub fn recover(path: &Path) -> io::Result<()> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if file.metadata()?.len() > 4096 {
+        return Err(io::Error::other("Invalid WLAN recovery record"));
+    }
+    let snapshot: WlanSnapshot = serde_json::from_reader(file.take(4096))?;
+    if !snapshot
+        .name
+        .strip_prefix("PdaLink-Rust-")
+        .is_some_and(|suffix| {
+            suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+        || !snapshot.ssid.starts_with("DIRECT-")
+        || !snapshot.address.is_private()
+    {
+        return Err(io::Error::other("Invalid WLAN recovery record"));
+    }
+    let interface = GUID::from_u128(snapshot.interface.parse().map_err(io::Error::other)?);
+    if interface_alias(&interface)? != "Wi-Fi" {
+        return Err(io::Error::other(
+            "WLAN recovery adapter is no longer named Wi-Fi",
+        ));
+    }
+    let client = WlanHandle::open()?;
+    let name: Vec<_> = snapshot.name.encode_utf16().chain([0]).collect();
+    cleanup(
+        &client,
+        &interface,
+        &name,
+        snapshot.ssid.as_bytes(),
+        snapshot.address,
+        (false, false),
+    )?;
+    snapshot.routes.set(&interface, false)?;
+    fs::remove_file(path)
+}
+
+fn cleanup(
+    client: &WlanHandle,
+    interface: &GUID,
+    profile: &[u16],
+    ssid: &[u8],
+    address: Ipv4Addr,
+    (association_notified, pending_notified): (bool, bool),
+) -> io::Result<()> {
+    if !profile_exists(client, interface, profile)? {
+        return Ok(());
+    }
+    let own_connection = match current_connection(client, interface, profile, ssid)? {
+        Some(connected) => connected,
+        // Windows can restrict BSSID-bearing current-connection queries. A
+        // connection notification or the exact Direct route then identifies our WLAN.
+        None => {
+            association_notified
+                || has_direct_route(interface_index(interface)?, address).unwrap_or(false)
+        }
+    };
+    let pending = pending_notified
+        && [
+            wlan_interface_state_associating,
+            wlan_interface_state_authenticating,
+            wlan_interface_state_discovering,
+        ]
+        .contains(&interface_state(client, interface)?);
+    if own_connection || pending {
+        wlan_result("WlanDisconnect", unsafe {
+            WlanDisconnect(client.0, interface, None)
+        })?;
+    }
+    let code = unsafe { WlanDeleteProfile(client.0, interface, PCWSTR(profile.as_ptr()), None) };
+    if code == ERROR_NOT_FOUND.0 {
+        Ok(())
+    } else {
+        wlan_result("WlanDeleteProfile", code)
+    }
+}
+
+fn profile_exists(client: &WlanHandle, interface: &GUID, profile: &[u16]) -> io::Result<bool> {
+    let mut pointer = ptr::null_mut::<WLAN_PROFILE_INFO_LIST>();
+    let status = unsafe { WlanGetProfileList(client.0, interface, None, &mut pointer) };
+    let _memory = WlanMemory(pointer.cast());
+    wlan_result("WlanGetProfileList", status)?;
+    if pointer.is_null() {
+        return Err(io::Error::other("Invalid WLAN profile list"));
+    }
+    let entries = unsafe {
+        slice::from_raw_parts(
+            ptr::addr_of!((*pointer).ProfileInfo).cast::<WLAN_PROFILE_INFO>(),
+            (*pointer).dwNumberOfItems as usize,
+        )
+    };
+    Ok(entries
+        .iter()
+        .any(|entry| profile_matches(&entry.strProfileName, profile)))
+}
+
+fn current_connection(
+    client: &WlanHandle,
+    interface: &GUID,
+    profile: &[u16],
+    ssid: &[u8],
+) -> io::Result<Option<bool>> {
+    let (status, len, data) =
+        query_interface(client, interface, wlan_intf_opcode_current_connection);
+    if status == ERROR_ACCESS_DENIED.0 {
+        return Ok(None);
+    }
+    if status == ERROR_INVALID_STATE.0 {
+        return Ok(Some(false));
+    }
+    wlan_result("WlanQueryInterface", status)?;
+    if data.0.is_null() || (len as usize) < size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+        return Err(io::Error::other("Invalid WLAN connection information"));
+    }
+    let attrs = unsafe { &*data.0.cast::<WLAN_CONNECTION_ATTRIBUTES>() };
+    let active_ssid = &attrs.wlanAssociationAttributes.dot11Ssid;
+    Ok(Some(
+        attrs.isState == wlan_interface_state_connected
+            && profile_matches(&attrs.strProfileName, profile)
+            && active_ssid.ucSSID.get(..active_ssid.uSSIDLength as usize) == Some(ssid),
+    ))
+}
+
+fn profile_matches(wide: &[u16], profile: &[u16]) -> bool {
+    wide.split_inclusive(|character| *character == 0).next() == Some(profile)
+}
+
+fn interface_state(client: &WlanHandle, interface: &GUID) -> io::Result<WLAN_INTERFACE_STATE> {
+    let (status, len, data) = query_interface(client, interface, wlan_intf_opcode_interface_state);
+    wlan_result("WlanQueryInterface", status)?;
+    if data.0.is_null() || (len as usize) < size_of::<WLAN_INTERFACE_STATE>() {
+        return Err(io::Error::other("Invalid WLAN adapter state"));
+    }
+    Ok(unsafe { *data.0.cast::<WLAN_INTERFACE_STATE>() })
+}
+
+fn query_interface(
+    client: &WlanHandle,
+    interface: &GUID,
+    opcode: WLAN_INTF_OPCODE,
+) -> (u32, u32, WlanMemory) {
+    let mut len = 0;
+    let mut pointer = ptr::null_mut();
+    let status = unsafe {
+        WlanQueryInterface(
+            client.0,
+            interface,
+            opcode,
+            None,
+            &mut len,
+            &mut pointer,
+            None,
+        )
+    };
+    (status, len, WlanMemory(pointer))
+}
+
+fn has_direct_route(index: u32, endpoint: Ipv4Addr) -> io::Result<bool> {
+    let mut route = MIB_IPFORWARDROW::default();
+    wlan_result("GetBestRoute", unsafe {
+        GetBestRoute(u32::from_ne_bytes(endpoint.octets()), None, &mut route)
+    })?;
+    Ok(route.dwForwardIfIndex == index && route.dwForwardNextHop == 0)
+}
+
+struct WlanNotification {
+    interface: GUID,
+    profile_name: Vec<u16>,
+    connected: AtomicBool,
+    pending: AtomicBool,
+    reason: AtomicU32,
+}
+
+unsafe extern "system" fn wlan_notification(data: *mut L2_NOTIFICATION_DATA, context: *mut c_void) {
+    // The notification buffer is valid for the callback and the context survives
+    // until after WlanCloseHandle has released the callback registration.
+    let (Some(data), Some(context)) = (unsafe { data.as_ref() }, unsafe {
+        context.cast::<WlanNotification>().as_ref()
+    }) else {
+        return;
+    };
+    if data.InterfaceGuid != context.interface
+        || data.NotificationSource != WLAN_NOTIFICATION_SOURCE_ACM
+        || (data.dwDataSize as usize)
+            < std::mem::offset_of!(WLAN_CONNECTION_NOTIFICATION_DATA, strProfileXml)
+    {
+        return;
+    }
+    let detail = data.pData.cast::<WLAN_CONNECTION_NOTIFICATION_DATA>();
+    if detail.is_null() {
+        return;
+    }
+    let profile_name = unsafe { &*ptr::addr_of!((*detail).strProfileName) };
+    if !profile_matches(profile_name, &context.profile_name) {
+        return;
+    }
+    let code = WLAN_NOTIFICATION_ACM(data.NotificationCode as i32);
+    if code == wlan_notification_acm_connection_start {
+        context
+            .reason
+            .store(WLAN_REASON_CODE_SUCCESS, Ordering::Release);
+        context.pending.store(true, Ordering::Release);
+    } else if code == wlan_notification_acm_connection_complete {
+        context.pending.store(false, Ordering::Release);
+        let reason = unsafe { (*detail).wlanReasonCode };
+        context.reason.store(reason, Ordering::Release);
+        context
+            .connected
+            .store(reason == WLAN_REASON_CODE_SUCCESS, Ordering::Release);
+    } else if code == wlan_notification_acm_connection_attempt_fail
+        || code == wlan_notification_acm_disconnected
+    {
+        context
+            .reason
+            .store(unsafe { (*detail).wlanReasonCode }, Ordering::Release);
+        context.pending.store(false, Ordering::Release);
+        context.connected.store(false, Ordering::Release);
     }
 }
 
@@ -184,16 +463,16 @@ impl WlanHandle {
                 (*pointer).dwNumberOfItems as usize,
             )
         };
-        entries
+        let interface = entries
             .iter()
-            .find(|entry| entry.isState == wlan_interface_state_disconnected)
-            .or_else(|| {
-                entries
-                    .iter()
-                    .find(|entry| entry.isState == wlan_interface_state_connected)
-            })
-            .map(|entry| entry.InterfaceGuid)
-            .ok_or_else(|| io::Error::other("No available WLAN interface"))
+            .find(|entry| interface_alias(&entry.InterfaceGuid).is_ok_and(|alias| alias == "Wi-Fi"))
+            .ok_or_else(|| io::Error::other("No available WLAN adapter named Wi-Fi"))?;
+        if interface.isState != wlan_interface_state_disconnected {
+            return Err(io::Error::other(
+                "The Wi-Fi adapter must be enabled and disconnected",
+            ));
+        }
+        Ok(interface.InterfaceGuid)
     }
 }
 
@@ -223,20 +502,118 @@ fn wlan_result(operation: &str, status: u32) -> io::Result<()> {
     }
 }
 
-fn interface_index(interface: &GUID) -> io::Result<u32> {
-    let mut luid = NET_LUID_LH::default();
-    let mut index = 0;
-    // Both IP Helper output pointers reference initialized storage.
-    unsafe {
-        wlan_result(
-            "ConvertInterfaceGuidToLuid",
-            ConvertInterfaceGuidToLuid(interface, &mut luid).0,
-        )?;
-        wlan_result(
-            "ConvertInterfaceLuidToIndex",
-            ConvertInterfaceLuidToIndex(&luid, &mut index).0,
-        )?;
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+struct DefaultRoutes {
+    // Only families whose original DisableDefaultRoutes was false are owned.
+    ipv4: bool,
+    ipv6: bool,
+}
+
+impl DefaultRoutes {
+    fn capture(interface: &GUID) -> io::Result<Self> {
+        let luid = interface_luid(interface)?;
+        let ipv4 = ip_interface(luid, AF_INET)?
+            .ok_or_else(|| io::Error::other("IPv4 is not bound to the Wi-Fi adapter"))?;
+        let ipv6 = ip_interface(luid, AF_INET6)?;
+        Ok(Self {
+            ipv4: !ipv4.DisableDefaultRoutes,
+            ipv6: ipv6.is_some_and(|row| !row.DisableDefaultRoutes),
+        })
     }
+
+    fn set(self, interface: &GUID, disable: bool) -> io::Result<()> {
+        if !self.ipv4 && !self.ipv6 {
+            return Ok(());
+        }
+        let luid = interface_luid(interface)?;
+        let mut failure = None;
+        for (family, owned) in [(AF_INET, self.ipv4), (AF_INET6, self.ipv6)] {
+            if owned && let Err(error) = set_default_route(luid, family, disable) {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+
+fn verify_default_routes(interface: &GUID) -> io::Result<()> {
+    let luid = interface_luid(interface)?;
+    for family in [AF_INET, AF_INET6] {
+        if ip_interface(luid, family)?.is_some_and(|row| !row.DisableDefaultRoutes) {
+            return Err(io::Error::other("Wi-Fi default routes are not disabled"));
+        }
+    }
+    Ok(())
+}
+
+fn ip_interface(
+    luid: NET_LUID_LH,
+    family: ADDRESS_FAMILY,
+) -> io::Result<Option<MIB_IPINTERFACE_ROW>> {
+    let mut row = MIB_IPINTERFACE_ROW {
+        InterfaceLuid: luid,
+        Family: family,
+        ..Default::default()
+    };
+    match unsafe { GetIpInterfaceEntry(&mut row) } {
+        ERROR_NOT_FOUND | ERROR_NOT_SUPPORTED => Ok(None),
+        status => {
+            wlan_result("GetIpInterfaceEntry", status.0)?;
+            Ok(Some(row))
+        }
+    }
+}
+
+fn set_default_route(luid: NET_LUID_LH, family: ADDRESS_FAMILY, disable: bool) -> io::Result<()> {
+    let mut row = ip_interface(luid, family)?
+        .ok_or_else(|| io::Error::other("Wi-Fi route settings are unavailable"))?;
+    if row.DisableDefaultRoutes == disable {
+        return Ok(());
+    }
+    row.DisableDefaultRoutes = disable;
+    let status = unsafe { SetIpInterfaceEntry(&mut row) };
+    if status == ERROR_ACCESS_DENIED {
+        return Err(io::Error::other(
+            "Run PdaLink as Administrator to protect the existing network from Wi-Fi default routes",
+        ));
+    }
+    wlan_result("SetIpInterfaceEntry", status.0)?;
+    if ip_interface(luid, family)?.is_some_and(|updated| updated.DisableDefaultRoutes == disable) {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "Windows did not retain Wi-Fi route settings",
+        ))
+    }
+}
+
+fn interface_luid(interface: &GUID) -> io::Result<NET_LUID_LH> {
+    let mut luid = NET_LUID_LH::default();
+    wlan_result("ConvertInterfaceGuidToLuid", unsafe {
+        ConvertInterfaceGuidToLuid(interface, &mut luid).0
+    })?;
+    Ok(luid)
+}
+
+fn interface_alias(interface: &GUID) -> io::Result<String> {
+    let mut alias = [0; IF_MAX_STRING_SIZE as usize + 1];
+    let luid = interface_luid(interface)?;
+    wlan_result("ConvertInterfaceLuidToAlias", unsafe {
+        ConvertInterfaceLuidToAlias(&luid, &mut alias).0
+    })?;
+    let end = alias
+        .iter()
+        .position(|character| *character == 0)
+        .unwrap_or(alias.len());
+    Ok(String::from_utf16_lossy(&alias[..end]))
+}
+
+fn interface_index(interface: &GUID) -> io::Result<u32> {
+    let luid = interface_luid(interface)?;
+    let mut index = 0;
+    wlan_result("ConvertInterfaceLuidToIndex", unsafe {
+        ConvertInterfaceLuidToIndex(&luid, &mut index).0
+    })?;
     Ok(index)
 }
 

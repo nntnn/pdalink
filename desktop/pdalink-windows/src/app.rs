@@ -1,38 +1,129 @@
-use std::env;
 use std::error::Error;
-use std::fs::{self, File, OpenOptions};
+use std::ffi::OsString;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use pdalink_core::{
     CheckState, ConnectionProfile, ConnectionState, DEFAULT_PROBE_TARGET, RetryPolicy,
-    parse_connection_uri, verified_probe,
+    verified_probe,
 };
 use tokio_util::sync::CancellationToken;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
-use windows::Win32::Foundation::WAIT_FAILED;
+use windows::Win32::Foundation::{HWND, WAIT_FAILED};
+use windows::Win32::System::Com::CoCreateGuid;
+use windows::Win32::UI::Shell::{
+    NIF_GUID, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MB_ICONERROR, MB_OK, MSG, MessageBoxW, MsgWaitForMultipleObjects, PM_REMOVE,
     PeekMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT,
 };
-use windows::core::PCWSTR;
-use zeroize::Zeroizing;
+use windows::core::{GUID, PCWSTR};
 
+use crate::profile;
 use crate::proxy::{self, ProxyLease};
+use crate::runtime::{self, Action, AppPaths, Status, Watchdog};
+use crate::tunnel::Tunnel;
 use crate::wlan::WlanSession;
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
-pub fn run() -> AppResult<()> {
+pub fn run(args: &[OsString]) -> AppResult<()> {
     let paths = AppPaths::discover()?;
+    match args {
+        [] => run_tray(paths),
+        [command] if command == "--watchdog" => Ok(runtime::watchdog()?),
+        [command] if command == "import-stdin" => {
+            let _lock = paths.lock()?;
+            Ok(profile::save(&paths.profile, &profile::from_stdin()?)?)
+        }
+        [command, path] if command == "import-qr" => {
+            let _lock = paths.lock()?;
+            Ok(profile::save(&paths.profile, &profile::from_qr_file(Path::new(path))?)?)
+        }
+        [command, options @ ..] if command == "run" => run_headless(paths, options),
+        [command] if command == "auto-off" => Ok(runtime::send(&paths, Action::AutoOff)?),
+        [command] if command == "leave" => Ok(runtime::send(&paths, Action::Leave)?),
+        [command] if command == "recover" => {
+            let _lock = paths.lock()?;
+            Ok(paths.recover()?)
+        }
+        [command] if command == "status" => {
+            if let Ok(_lock) = paths.lock() {
+                println!(r#"{{"phase":"Not running","active":false}}"#);
+            } else {
+                println!("{}", std::fs::read_to_string(&paths.status)?);
+            }
+            Ok(())
+        }
+        [command] if command == "check-wininet" => {
+            let code = proxy::check_https(&paths.journal)?;
+            println!("WinINET HTTPS status {code} via PAC proxy");
+            Ok(())
+        }
+        _ => Err(io::Error::other(
+            "Use import-stdin, import-qr FILE, run [--auto] [--tun] [--for-seconds N], auto-off, leave, status, check-wininet or recover",
+        ).into()),
+    }
+}
+
+fn run_headless(paths: AppPaths, mut options: &[OsString]) -> AppResult<()> {
+    let mut auto = None;
+    let mut tun = false;
+    let mut duration = None;
+    while let [flag, rest @ ..] = options {
+        options = rest;
+        if flag == "--auto" {
+            auto = Some(true);
+        } else if flag == "--tun" {
+            tun = true;
+        } else if flag == "--for-seconds" {
+            let [value, rest @ ..] = rest else {
+                return Err(io::Error::other("--for-seconds requires a positive integer").into());
+            };
+            let value: u32 = value.to_str().unwrap_or_default().parse()?;
+            if value == 0 {
+                return Err(io::Error::other("--for-seconds requires a positive integer").into());
+            }
+            duration = Some(Duration::from_secs(value.into()));
+            options = rest;
+        } else {
+            return Err(io::Error::other("Unknown run option").into());
+        }
+    }
     let _lock = paths.lock()?;
-    let mut controller = Controller::new(paths);
+    let mut controller = Controller::new(paths, auto, tun)?;
+    if controller.profile.is_none() {
+        return Err(io::Error::other("Import a connection before starting PdaLink").into());
+    }
+    let mut watch = Watchdog::start()?;
+    controller.request_connect();
+    let deadline = duration.map(|duration| Instant::now() + duration);
+    loop {
+        watch.check()?;
+        controller.tick()?;
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) && controller.desired {
+            controller.stop();
+        }
+        if !controller.desired && controller.job.is_none() {
+            controller.publish_status()?;
+            return controller.stop_result();
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn run_tray(paths: AppPaths) -> AppResult<()> {
+    let _lock = paths.lock()?;
+    let mut controller = Controller::new(paths, None, false)?;
+    let mut watch = Watchdog::start()?;
     let tray = Tray::new()?;
     let mut shown = String::new();
+    let mut was_live = false;
     let mut quitting = false;
     loop {
         let was_quitting = quitting;
@@ -55,24 +146,37 @@ pub fn run() -> AppResult<()> {
                 controller.action(&tray, &event);
             }
         }
-        if quitting && !was_quitting && controller.job.is_some() {
+        if quitting && !was_quitting {
             controller.stop();
         }
-        controller.tick();
+        watch.check()?;
+        controller.tick()?;
         if quitting && controller.job.is_none() {
-            if let Some(error) = controller.stop_error.take() {
-                return Err(io::Error::other(error).into());
-            }
-            return Ok(());
+            return controller.stop_result();
         }
         if shown != controller.status {
             tray.status(&controller.status)?;
             shown.clone_from(&controller.status);
         }
-        tray.connect.set_enabled(controller.job.is_none());
-        tray.import.set_enabled(controller.job.is_none());
+        if controller.live != was_live {
+            tray.notify(if controller.live {
+                if controller.tun {
+                    "Wintun connected"
+                } else {
+                    "Wi-Fi Direct proxy connected"
+                }
+            } else {
+                "Wi-Fi Direct proxy disconnected"
+            });
+            was_live = controller.live;
+        }
+        let idle = controller.job.is_none();
+        tray.connect.set_enabled(idle);
+        tray.clipboard.set_enabled(idle);
+        tray.qr_file.set_enabled(idle);
+        tray.wintun.set_enabled(idle && !controller.desired);
+        tray.wintun.set_checked(controller.tun);
         tray.auto_connect.set_checked(controller.auto_connect);
-        // Wake for Windows messages or to check the background job's channel.
         if unsafe { MsgWaitForMultipleObjects(None, false, 100, QS_ALLINPUT) } == WAIT_FAILED {
             return Err(io::Error::last_os_error().into());
         }
@@ -81,7 +185,6 @@ pub fn run() -> AppResult<()> {
 
 pub fn show_error(message: &str) {
     let wide: Vec<_> = message.encode_utf16().chain([0]).collect();
-    // Both strings are NUL-terminated and valid throughout this call.
     unsafe {
         MessageBoxW(
             None,
@@ -94,11 +197,14 @@ pub fn show_error(message: &str) {
 
 struct Tray {
     icon: TrayIcon,
+    guid: GUID,
     status_line: MenuItem,
-    import: MenuItem,
+    clipboard: MenuItem,
+    qr_file: MenuItem,
     connect: MenuItem,
     disconnect: MenuItem,
     auto_connect: CheckMenuItem,
+    wintun: CheckMenuItem,
     quit: MenuItem,
 }
 
@@ -106,16 +212,18 @@ impl Tray {
     fn new() -> AppResult<Self> {
         let menu = Menu::new();
         let status_line = MenuItem::new("Disconnected", false, None);
-        let import = MenuItem::new("Import connection from clipboard", true, None);
+        let clipboard = MenuItem::new("Import connection from clipboard", true, None);
+        let qr_file = MenuItem::new("Import connection from QR image", true, None);
         let connect = MenuItem::new("Connect", true, None);
         let disconnect = MenuItem::new("Disconnect", true, None);
         let auto_connect = CheckMenuItem::new("Auto-connect", true, false, None);
-        let wintun = MenuItem::new("Wintun mode (Phase B)", false, None);
+        let wintun = CheckMenuItem::new("Use Wintun (IPv4)", true, false, None);
         let quit = MenuItem::new("Quit", true, None);
         menu.append_items(&[
             &status_line,
             &PredefinedMenuItem::separator(),
-            &import,
+            &clipboard,
+            &qr_file,
             &connect,
             &disconnect,
             &auto_connect,
@@ -123,19 +231,24 @@ impl Tray {
             &PredefinedMenuItem::separator(),
             &quit,
         ])?;
+        let guid = GUID::from_u128(0x344ecea8_439a_4620_86fb_a8955335d738);
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip("PdaLink · Disconnected")
             .with_icon(tray_icon()?)
             .with_menu_on_left_click(true)
+            .with_guid(guid.to_u128())
             .build()?;
         Ok(Self {
             icon,
+            guid,
             status_line,
-            import,
+            clipboard,
+            qr_file,
             connect,
             disconnect,
             auto_connect,
+            wintun,
             quit,
         })
     }
@@ -151,6 +264,32 @@ impl Tray {
             .collect();
         self.icon.set_tooltip(Some(tooltip))?;
         Ok(())
+    }
+
+    fn hwnd(&self) -> HWND {
+        HWND(self.icon.window_handle())
+    }
+
+    fn notify(&self, message: &str) {
+        let mut notification = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd(),
+            uFlags: NIF_GUID | NIF_INFO,
+            guidItem: self.guid,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        for (target, source) in notification.szInfo.iter_mut().zip(message.encode_utf16()) {
+            *target = source;
+        }
+        for (target, source) in notification
+            .szInfoTitle
+            .iter_mut()
+            .zip("PdaLink".encode_utf16())
+        {
+            *target = source;
+        }
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &notification) };
     }
 }
 
@@ -174,117 +313,120 @@ fn tray_icon() -> Result<Icon, tray_icon::BadIcon> {
     Icon::from_rgba(pixels, 16, 16)
 }
 
-struct AppPaths {
-    directory: PathBuf,
-    journal: PathBuf,
-    legacy: PathBuf,
-}
-
-impl AppPaths {
-    fn discover() -> io::Result<Self> {
-        let local = env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .ok_or_else(|| io::Error::other("LOCALAPPDATA is unavailable"))?;
-        let root = local.join("PdaLink");
-        let directory = root.join("rust");
-        fs::create_dir_all(&directory)?;
-        Ok(Self {
-            journal: directory.join("wininet-restore.json"),
-            legacy: root
-                .join("runtime")
-                .join("windows-wifi-direct-internet.json"),
-            directory,
-        })
-    }
-
-    fn lock(&self) -> AppResult<File> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.directory.join("tray.lock"))?;
-        lock.try_lock().map_err(|_| {
-            io::Error::other("PdaLink tray is already open or its lock is unavailable")
-        })?;
-        Ok(lock)
-    }
-}
-
 struct Controller {
     paths: AppPaths,
+    instance: String,
     profile: Option<Arc<ConnectionProfile>>,
     job: Option<Job>,
     auto_connect: bool,
     desired: bool,
+    tun: bool,
     failures: u32,
     next_attempt: Option<Instant>,
     status: String,
+    published: Vec<u8>,
+    live: bool,
     stop_error: Option<String>,
 }
 
 impl Controller {
-    fn new(paths: AppPaths) -> Self {
-        let status = if paths.journal.exists() {
-            "Previous WinINET session needs recovery"
-        } else {
-            "Disconnected"
-        };
-        Self {
+    fn new(paths: AppPaths, auto: Option<bool>, tun: bool) -> io::Result<Self> {
+        proxy::recover(&paths.journal)?;
+        let recovery = crate::wlan::recover(&paths.wlan_journal);
+        let auto_connect = auto.unwrap_or(paths.auto.try_exists()?);
+        let profile = profile::load(&paths.profile)?.map(Arc::new);
+        let instance = format!(
+            "{:032x}",
+            unsafe { CoCreateGuid() }
+                .map_err(io::Error::other)?
+                .to_u128()
+        );
+        let mut controller = Self {
             paths,
-            profile: None,
+            instance,
+            profile,
             job: None,
-            auto_connect: false,
+            auto_connect,
             desired: false,
+            tun,
             failures: 0,
             next_attempt: None,
-            status: status.to_owned(),
+            status: recovery.err().map_or_else(
+                || "Disconnected".to_owned(),
+                |error| format!("WLAN recovery pending ({error})"),
+            ),
+            published: Vec::new(),
+            live: false,
             stop_error: None,
+        };
+        if auto_connect && controller.profile.is_some() {
+            controller.request_connect();
         }
+        controller.publish_status()?;
+        Ok(controller)
     }
 
     fn action(&mut self, tray: &Tray, event: &MenuEvent) {
-        if event.id == tray.connect.id() {
-            if self.profile.is_none() && !self.import_profile() {
-                return;
+        let result = if event.id == tray.connect.id() {
+            if self.profile.is_none() {
+                self.register(profile::from_clipboard())
+            } else {
+                Ok(())
             }
-            self.request_connect();
-        } else if event.id == tray.import.id() {
-            if self.import_profile() && self.auto_connect {
-                self.request_connect();
-            }
+            .map(|()| self.request_connect())
+        } else if event.id == tray.clipboard.id() {
+            self.register(profile::from_clipboard())
+        } else if event.id == tray.qr_file.id() {
+            profile::choose_qr_file(tray.hwnd()).and_then(|file| {
+                if let Some(file) = file {
+                    self.register(profile::from_qr_file(&file))
+                } else {
+                    Ok(())
+                }
+            })
         } else if event.id == tray.disconnect.id() {
-            self.stop();
+            self.set_auto(false)
         } else if event.id == tray.auto_connect.id() {
-            self.auto_connect = !self.auto_connect;
-            if self.auto_connect && self.profile.is_some() {
-                self.request_connect();
-            } else if self.job.is_none() {
-                self.next_attempt = None;
-                self.desired = false;
-            }
+            self.set_auto(!self.auto_connect)
+        } else if event.id == tray.wintun.id() {
+            self.tun = !self.tun;
+            Ok(())
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result {
+            self.status = error.to_string();
+            tray.notify("PdaLink action failed. See the tray status.");
         }
     }
 
-    fn import_profile(&mut self) -> bool {
-        let result = arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text());
-        let Ok(text) = result else {
-            self.status = "Copy the connection URI to the clipboard first".to_owned();
-            return false;
-        };
-        let text = Zeroizing::new(text);
-        match parse_connection_uri(&text) {
-            Ok(profile) => {
-                self.profile = Some(Arc::new(profile));
-                self.status = "Connection imported".to_owned();
-                true
+    fn register(&mut self, profile: io::Result<ConnectionProfile>) -> io::Result<()> {
+        let profile = profile?;
+        profile::save(&self.paths.profile, &profile)?;
+        self.profile = Some(Arc::new(profile));
+        self.status = "Phone registered".to_owned();
+        if self.auto_connect {
+            self.request_connect();
+        }
+        Ok(())
+    }
+
+    fn set_auto(&mut self, enable: bool) -> io::Result<()> {
+        self.auto_connect = enable;
+        if enable {
+            runtime::replace(&self.paths.auto, b"enabled\n")?;
+            if self.profile.is_some() && self.job.is_none() {
+                self.request_connect();
             }
-            Err(error) => {
-                self.status = error.to_string();
-                false
+        } else {
+            self.stop();
+            match std::fs::remove_file(&self.paths.auto) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
         }
+        Ok(())
     }
 
     fn request_connect(&mut self) {
@@ -301,25 +443,60 @@ impl Controller {
             self.status = "Disconnecting".to_owned();
             job.cancel.cancel();
         } else {
-            let result = proxy::recover(&self.paths.journal);
+            let result = self.paths.recover();
             self.finish_stop(result.err().map(|error| error.to_string()));
         }
     }
 
     fn finish_stop(&mut self, error: Option<String>) {
-        if let Some(error) = &error {
-            self.status.clone_from(error);
-        } else {
-            self.status = "Disconnected".to_owned();
-        }
+        self.live = false;
+        self.status = error.clone().unwrap_or_else(|| "Disconnected".to_owned());
         self.stop_error = error;
     }
 
-    fn tick(&mut self) {
+    fn stop_result(&self) -> AppResult<()> {
+        if let Some(error) = &self.stop_error {
+            Err(io::Error::other(error.clone()).into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn publish_status(&mut self) -> io::Result<()> {
+        let status = serde_json::to_vec(&Status {
+            instance: self.instance.clone(),
+            pid: std::process::id(),
+            phase: self.status.clone(),
+            auto_connect: self.auto_connect,
+            registered: self.profile.is_some(),
+            active: self.live,
+            tun: self.tun,
+        })?;
+        if status != self.published {
+            runtime::replace(&self.paths.status, &status)?;
+            self.published = status;
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self) -> io::Result<()> {
+        if let Some(action) = runtime::receive(&self.paths, &self.instance) {
+            self.set_auto(false)?;
+            if matches!(action, Action::Leave) {
+                self.status = "Disconnecting".to_owned();
+                if self.job.is_none() {
+                    self.status = "Disconnected".to_owned();
+                }
+            }
+        }
         if let Some(job) = &self.job {
-            for status in job.status.try_iter() {
+            for update in job.status.try_iter() {
                 if !job.cancel.is_cancelled() {
-                    self.status = status;
+                    if update.ready {
+                        self.failures = 0;
+                        self.live = true;
+                    }
+                    self.status = update.message;
                 }
             }
             if job.thread.is_finished() {
@@ -340,7 +517,7 @@ impl Controller {
         {
             self.next_attempt = None;
             if let Some(profile) = &self.profile {
-                match Job::start(profile.clone(), &self.paths) {
+                match Job::start(profile.clone(), &self.paths, self.tun) {
                     Ok(job) => {
                         self.status = "Joining Wi-Fi".to_owned();
                         self.job = Some(job);
@@ -349,9 +526,11 @@ impl Controller {
                 }
             }
         }
+        self.publish_status()
     }
 
     fn finish_job(&mut self, outcome: Result<(), SessionError>) {
+        self.live = false;
         if !self.desired {
             self.finish_stop(outcome.err().map(|error| error.message));
             return;
@@ -360,16 +539,18 @@ impl Controller {
             Ok(()) => SessionError::retryable("Connection ended"),
             Err(error) => error,
         };
-        self.status = error.message;
         self.failures = self.failures.saturating_add(1);
         if self.auto_connect
             && error.retry
             && let Some(delay) = RetryPolicy::AutoConnect.next_delay(self.failures)
         {
+            self.status = format!("{} · retry in {} s", error.message, delay.as_secs());
             self.next_attempt = Some(Instant::now() + delay);
         } else {
             self.desired = false;
             self.next_attempt = None;
+            self.stop_error = Some(error.message.clone());
+            self.status = error.message;
         }
     }
 }
@@ -380,20 +561,34 @@ impl Drop for Controller {
             job.cancel.cancel();
             let _ = job.thread.join();
         }
+        let _ = self.paths.recover();
     }
+}
+
+struct SessionUpdate {
+    message: String,
+    ready: bool,
+}
+
+fn update(publisher: &mpsc::Sender<SessionUpdate>, message: impl Into<String>, ready: bool) {
+    let _ = publisher.send(SessionUpdate {
+        message: message.into(),
+        ready,
+    });
 }
 
 struct Job {
     cancel: CancellationToken,
     thread: JoinHandle<Result<(), SessionError>>,
-    status: mpsc::Receiver<String>,
+    status: mpsc::Receiver<SessionUpdate>,
 }
 
 impl Job {
-    fn start(profile: Arc<ConnectionProfile>, paths: &AppPaths) -> io::Result<Self> {
+    fn start(profile: Arc<ConnectionProfile>, paths: &AppPaths, tun: bool) -> io::Result<Self> {
         let cancel = CancellationToken::new();
         let child = cancel.clone();
         let journal = paths.journal.clone();
+        let wlan_journal = paths.wlan_journal.clone();
         let legacy = paths.legacy.clone();
         let (publisher, status) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -405,6 +600,7 @@ impl Job {
                     ));
                 }
                 proxy::recover(&journal).map_err(SessionError::permanent)?;
+                crate::wlan::recover(&wlan_journal).map_err(SessionError::permanent)?;
                 if child.is_cancelled() {
                     return Ok(());
                 }
@@ -412,10 +608,23 @@ impl Job {
                     .enable_all()
                     .build()
                     .map_err(SessionError::permanent)?;
-                let mut wlan = WlanSession::start(&profile).map_err(SessionError::permanent)?;
-                let session =
-                    runtime.block_on(run_session(&profile, &wlan, journal, &child, publisher));
-                with_cleanup(session, wlan.stop())
+                let mut wlan =
+                    WlanSession::start(&profile, &wlan_journal).map_err(SessionError::retryable)?;
+                let session = runtime.block_on(run_session(
+                    &profile, &wlan, journal, tun, &child, publisher,
+                ));
+                match wlan.stop() {
+                    Ok(()) => session,
+                    Err(error) => match session {
+                        Err(session) if !session.retry => Err(SessionError::permanent(format!(
+                            "{}. WLAN recovery pending ({error})",
+                            session.message,
+                        ))),
+                        _ => Err(SessionError::retryable(format!(
+                            "WLAN recovery pending ({error})"
+                        ))),
+                    },
+                }
             })?;
         Ok(Self {
             cancel,
@@ -450,68 +659,118 @@ async fn run_session(
     profile: &ConnectionProfile,
     wlan: &WlanSession,
     journal: PathBuf,
+    use_tun: bool,
     cancel: &CancellationToken,
-    publisher: mpsc::Sender<String>,
+    publisher: mpsc::Sender<SessionUpdate>,
 ) -> Result<(), SessionError> {
     let address = *profile.proxy.address().ip();
     let start = Instant::now();
     let mut associated = false;
     loop {
-        if wlan.associated().map_err(SessionError::permanent)? {
+        if wlan.associated().map_err(SessionError::retryable)? {
             if !associated {
                 associated = true;
-                let _ = publisher.send("Wi-Fi associated · waiting for route".to_owned());
+                update(&publisher, "Wi-Fi associated · waiting for route", false);
             }
             if wlan.has_direct_route(address).unwrap_or(false) {
                 break;
             }
         }
         if start.elapsed() >= Duration::from_secs(25) {
-            return Err(SessionError::retryable(
-                "Wi-Fi or the direct proxy route did not become ready",
-            ));
+            let detail = if associated {
+                "Wi-Fi associated but its direct proxy route did not become ready".to_owned()
+            } else if let Some(reason) = wlan.failure_reason() {
+                format!("Wi-Fi association failed (WLAN reason {reason})")
+            } else {
+                "Wi-Fi association did not become ready".to_owned()
+            };
+            return Err(SessionError::retryable(detail));
         }
         if !pause(Duration::from_millis(350), cancel).await {
             return Ok(());
         }
     }
 
-    let _ = publisher.send("Wi-Fi ready · checking PAC and HTTPS".to_owned());
+    update(&publisher, "Wi-Fi ready · checking PAC and HTTPS", false);
     let Some(state) = verify(profile, cancel).await? else {
         return Ok(());
     };
-    let _ = publisher.send(health_status(&state));
     if !state.ready() {
         return Err(SessionError::retryable(health_status(&state)));
     }
+    assert_direct_route(wlan, address)?;
     if cancel.is_cancelled() {
         return Ok(());
     }
-    assert_direct_route(wlan, address)?;
-    let mut lease =
-        ProxyLease::install(&journal, profile.proxy).map_err(SessionError::permanent)?;
-    let result = monitor(profile, wlan, &lease, cancel, &publisher).await;
-    with_cleanup(result, lease.restore())
+
+    if use_tun {
+        let tunnel = Tunnel::start(address, wlan.index()).map_err(SessionError::permanent)?;
+        update(
+            &publisher,
+            format!("Wintun active · {}", health_status(&state)),
+            true,
+        );
+        let tunnel_cancel = cancel.child_token();
+        let engine = tunnel.run(profile.proxy.address(), &tunnel_cancel);
+        tokio::pin!(engine);
+        tokio::select! {
+            biased;
+            result = monitor(profile, wlan, None, cancel, &publisher) => {
+                tunnel_cancel.cancel();
+                with_cleanup(result, engine.await)
+            }
+            result = &mut engine => {
+                result.map_err(SessionError::retryable)?;
+                Err(SessionError::retryable("Wintun stopped"))
+            }
+        }
+    } else {
+        let mut lease =
+            ProxyLease::install(&journal, profile.proxy).map_err(SessionError::permanent)?;
+        update(
+            &publisher,
+            format!("WinINET PAC active · {}", health_status(&state)),
+            true,
+        );
+        let result = monitor(profile, wlan, Some(&lease), cancel, &publisher).await;
+        with_cleanup(result, lease.restore())
+    }
 }
 
 async fn monitor(
     profile: &ConnectionProfile,
     wlan: &WlanSession,
-    lease: &ProxyLease,
+    lease: Option<&ProxyLease>,
     cancel: &CancellationToken,
-    publisher: &mpsc::Sender<String>,
+    publisher: &mpsc::Sender<SessionUpdate>,
 ) -> Result<(), SessionError> {
-    while pause(Duration::from_secs(8), cancel).await {
+    let mut ticks: u32 = 0;
+    while pause(Duration::from_secs(1), cancel).await {
         assert_direct_route(wlan, *profile.proxy.address().ip())?;
-        lease.verify().map_err(SessionError::permanent)?;
+        ticks += 1;
+        if ticks < 4 {
+            continue;
+        }
+        ticks = 0;
+        if let Some(lease) = lease {
+            lease.verify().map_err(SessionError::permanent)?;
+        }
         let Some(state) = verify(profile, cancel).await? else {
             break;
         };
-        let status = health_status(&state);
-        if state.proxy != CheckState::Ready {
-            return Err(SessionError::retryable(status));
+        if !state.ready() {
+            return Err(SessionError::retryable(health_status(&state)));
         }
-        let _ = publisher.send(status);
+        let mode = if lease.is_some() {
+            "WinINET PAC active"
+        } else {
+            "Wintun active"
+        };
+        update(
+            publisher,
+            format!("{mode} · {}", health_status(&state)),
+            true,
+        );
     }
     Ok(())
 }
@@ -534,7 +793,7 @@ fn assert_direct_route(
     wlan: &WlanSession,
     address: std::net::Ipv4Addr,
 ) -> Result<(), SessionError> {
-    if wlan.associated().map_err(SessionError::permanent)?
+    if wlan.associated().map_err(SessionError::retryable)?
         && wlan.has_direct_route(address).unwrap_or(false)
     {
         Ok(())
@@ -559,7 +818,7 @@ async fn verify(
     if cancel.is_cancelled() {
         Ok(None)
     } else {
-        state.map(Some).map_err(SessionError::permanent)
+        state.map(Some).map_err(SessionError::retryable)
     }
 }
 
@@ -580,7 +839,7 @@ fn health_status(state: &ConnectionState) -> String {
         }
     }
     format!(
-        "Wi-Fi {} · proxy {} · HTTPS {} · upstream {}",
+        "Wi-Fi {} · PAC {} · HTTPS {} · upstream {}",
         word(state.link),
         word(state.proxy),
         word(state.https),

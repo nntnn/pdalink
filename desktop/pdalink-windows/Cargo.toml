@@ -6,8 +6,13 @@ license-file.workspace = true
 publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-arboard = { version = "3.7", default-features = false }
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+rqrr = { version = "0.10", default-features = false }
 pdalink-core.workspace = true
+pdalink-tun = { path = "../pdalink-tun" }
+sha2 = "0.10"
+tun = { version = "0.8", features = ["async"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
@@ -20,7 +25,11 @@ windows = { version = "0.62", features = [
     "Win32_NetworkManagement_WiFi",
     "Win32_Networking_WinInet",
     "Win32_Networking_WinSock",
+    "Win32_Security_Cryptography",
     "Win32_System_Com",
+    "Win32_System_RemoteDesktop",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 zeroize.workspace = true
