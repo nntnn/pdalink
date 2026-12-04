@@ -337,14 +337,39 @@ pub fn validate_pac(body: &str, endpoint: ProxyEndpoint) -> Result<(), ProbeErro
         return Err(ProbeError::ResponseTooLarge);
     }
     let host = endpoint.address().ip().to_string();
-    let expected = format!(
+    let legacy = format!(
         "function FindProxyForURL(url, host) {{\n  if (host == \"{host}\") return \"DIRECT\";\n  return \"PROXY {endpoint}; DIRECT\";\n}}"
     );
     let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
-    if normalized.trim_end_matches('\n') != expected {
-        return Err(ProbeError::EndpointMismatch);
+    let script = normalized.trim_end_matches('\n');
+    if script == legacy || script == wifi_direct_pac(&host, endpoint) {
+        Ok(())
+    } else {
+        Err(ProbeError::EndpointMismatch)
     }
-    Ok(())
+}
+
+// Keep the accepted Wi-Fi Direct script aligned with HttpProxyServer.wifiDirectPac.
+fn wifi_direct_pac(host: &str, endpoint: ProxyEndpoint) -> String {
+    format!(
+        r#"function FindProxyForURL(url, host) {{
+  host = host.toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '');
+  if (host == "{host}"
+      || (host.indexOf('.') < 0 && host.indexOf(':') < 0)
+      || /\.(localhost|local|lan|home\.arpa)$/.test(host) || host == 'home.arpa') {{
+    return 'DIRECT';
+  }}
+  if (/^(\d{{1,3}}\.){{3}}\d{{1,3}}$/.test(host)
+      && /^(10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)/.test(host)) {{
+    return 'DIRECT';
+  }}
+  if (/^(f[cd][0-9a-f]{{2}}|fe[89ab][0-9a-f]):/.test(host)
+      || /^(0*:)*:0*1$|^(0*:){{7}}0*1$/.test(host)) {{
+    return 'DIRECT';
+  }}
+  return "PROXY {endpoint}";
+}}"#
+    )
 }
 
 fn split_response(response: &[u8]) -> Option<(&[u8], &[u8])> {

@@ -216,9 +216,15 @@ async fn manual_retries_are_bounded_and_auto_connect_backoff_remains_cancellable
     assert_eq!(result, Err(RetryError::Exhausted("unreachable")));
     assert_eq!(attempts, 4);
     assert_eq!(timestamp.elapsed(), Duration::from_secs(7));
+    for (failures, seconds) in (1..).zip([2, 5, 10, 15, 30, 45, 45, 45]) {
+        assert_eq!(
+            RetryPolicy::AutoConnect.next_delay(failures),
+            Some(Duration::from_secs(seconds))
+        );
+    }
     assert_eq!(
         RetryPolicy::AutoConnect.next_delay(u32::MAX),
-        Some(Duration::from_secs(60))
+        Some(Duration::from_secs(45))
     );
 
     let signal = cancel.clone();
@@ -233,5 +239,5 @@ async fn manual_retries_are_bounded_and_auto_connect_backoff_remains_cancellable
     })
     .await;
     assert_eq!(result, Err(RetryError::Cancelled));
-    assert_eq!(automatic_attempts, 2);
+    assert_eq!(automatic_attempts, 3);
 }

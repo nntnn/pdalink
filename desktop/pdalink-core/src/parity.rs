@@ -164,6 +164,26 @@ fn java_pac_vectors_require_the_complete_script() {
 }
 
 #[test]
+fn android_clientless_wifi_direct_pac_matches_the_complete_script() {
+    let endpoint = "http://192.168.49.1:8001".parse().unwrap();
+    let script = include_str!("../tests/fixtures/android-wifi-direct.pac");
+    let response = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{script}");
+    assert!(validate_pac_response(response.as_bytes(), true, endpoint).unwrap());
+    validate_pac(script, endpoint).unwrap();
+    for modified in [
+        script.replace(":8001", ":80010"),
+        script.replace("192.168.49.1", "192.168.49.2"),
+        script.replace("PROXY 192.168.49.1:8001", "PROXY 192.168.49.1:8001; DIRECT"),
+        format!("{script}\naltered();"),
+    ] {
+        assert!(matches!(
+            validate_pac(&modified, endpoint),
+            Err(ProbeError::EndpointMismatch)
+        ));
+    }
+}
+
+#[test]
 fn python_config_and_watch_state_load_and_round_trip() {
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path().join("config.json");

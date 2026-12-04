@@ -16,7 +16,7 @@ impl RetryPolicy {
         let seconds = match self {
             Self::Manual if failures >= 4 => return None,
             Self::Manual => 1 << exponent,
-            Self::AutoConnect => (5 << exponent.min(4)).min(60),
+            Self::AutoConnect => [2, 5, 10, 15, 30, 45][exponent.min(5) as usize],
         };
         Some(Duration::from_secs(seconds))
     }
