@@ -1,0 +1,26 @@
+[package]
+name = "pdalink-windows"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+arboard = { version = "3.7", default-features = false }
+pdalink-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio.workspace = true
+tokio-util.workspace = true
+tray-icon = { version = "0.26", default-features = false }
+windows = { version = "0.62", features = [
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_Networking_WinInet",
+    "Win32_Networking_WinSock",
+    "Win32_System_Com",
+    "Win32_UI_WindowsAndMessaging",
+] }
+zeroize.workspace = true

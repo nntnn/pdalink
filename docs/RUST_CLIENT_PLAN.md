@@ -1,6 +1,6 @@
 # PdaLink Rust desktop client plan
 
-Phase A starts from `main` at `2732d0b`. The Linux and Windows clients share the connection format, probe logic, and packet engine. See [the desktop ADR](adr/0004-rust-desktop-client.md) and [the existing device acceptance tests](CLIENT_DEVICE_TESTS.md).
+Phase A starts from `main` at `2732d0b`. The Linux and Windows clients share the connection format and probe logic. The workspace prepares a common packet engine for later native integration. See [the desktop ADR](adr/0004-rust-desktop-client.md) and [the existing device acceptance tests](CLIENT_DEVICE_TESTS.md).
 
 ## Module map
 
@@ -66,7 +66,7 @@ The Linux session D-Bus name and interface are `dev.pdalink.Client1`, with objec
 | Shell `install`, `setup`, `rescue`, `autostart`, udev/privilege helpers, GTK install | `linux` | Legacy during side-by-side. Phase B defines service and privilege setup, startup, repair, and rollback after functional parity. |
 | `windows_connection_qr.ps1` URI/clipboard/image/camera and show/connect/internet actions | `core`, `windows` | Phase A uses the shared parser and tray clipboard import. Phase B adds camera and image QR flows and validates profile import and connection on Windows. |
 | `windows_wifi_direct_common.ps1` stable WLAN profile, route/PAC verification | `windows`, `core` | Phase A uses the Windows WLAN API to create a per-user profile and connect. Phase B verifies WLAN scope, ownership, security modes, route selection and roaming. |
-| `windows_wifi_direct_internet.ps1` start/stop/status/test | `windows`, `core` | Phase A implements tray Connect, Disconnect, Auto-connect, and status tooltip with WinINET apply and restore. Phase B verifies settings notifications, reboot/rejoin, and interaction with external proxy settings. |
+| `windows_wifi_direct_internet.ps1` start/stop/status/test | `windows`, `core` | Phase A implements tray Connect, Disconnect, Auto-connect, and a status tooltip with WinINET apply and restore. The imported profile and auto-connect setting last for the tray session. Phase B verifies settings notifications, reboot/rejoin, and interaction with external proxy settings. |
 | `windows_wintun_setup.ps1`, `windows_wifi_direct_tunnel.ps1`, `windows/pdalink_wintun.py` | `windows`, `tun` | Phase A provides a Wintun stub. Phase B implements signed Wintun provisioning, protected runtime, route pin/split/DNS rollback, scoped recovery, and actual x570 tests. |
 | `windows_usb_internet.ps1`, `windows_usb_proxy_smoke.ps1`, `windows_tcp_relay.ps1` | `windows` | Legacy tools retain ADB forwarding, WinHTTP/WinINET legacy backup, smoke tests and explicit TCP relay. |
 
