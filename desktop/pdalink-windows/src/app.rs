@@ -27,7 +27,7 @@ use windows::core::{GUID, PCWSTR};
 use crate::profile;
 use crate::proxy::{self, ProxyLease};
 use crate::runtime::{self, Action, AppPaths, Status, Watchdog};
-use crate::tunnel::Tunnel;
+use crate::tunnel::{AdapterCache, Tunnel, timing};
 use crate::wlan::WlanSession;
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
@@ -321,6 +321,7 @@ struct Controller {
     instance: String,
     profile: Option<Arc<ConnectionProfile>>,
     job: Option<Job>,
+    adapters: Arc<AdapterCache>,
     auto_connect: bool,
     desired: bool,
     tun: bool,
@@ -349,6 +350,7 @@ impl Controller {
             instance,
             profile,
             job: None,
+            adapters: Arc::new(AdapterCache::default()),
             auto_connect,
             desired: false,
             tun,
@@ -393,7 +395,11 @@ impl Controller {
             self.set_auto(!self.auto_connect)
         } else if event.id == tray.wintun.id() {
             self.tun = !self.tun;
-            Ok(())
+            if !self.tun {
+                self.adapters.clear()
+            } else {
+                Ok(())
+            }
         } else {
             Ok(())
         };
@@ -510,6 +516,9 @@ impl Controller {
                     ))
                 });
                 self.finish_job(outcome);
+                if !self.tun {
+                    self.adapters.clear()?;
+                }
             }
         }
         if self.job.is_none()
@@ -520,7 +529,12 @@ impl Controller {
         {
             self.next_attempt = None;
             if let Some(profile) = &self.profile {
-                match Job::start(profile.clone(), &self.paths, self.tun) {
+                match Job::start(
+                    profile.clone(),
+                    &self.paths,
+                    self.tun,
+                    Arc::clone(&self.adapters),
+                ) {
                     Ok(job) => {
                         self.status = "Joining Wi-Fi".to_owned();
                         self.job = Some(job);
@@ -587,7 +601,12 @@ struct Job {
 }
 
 impl Job {
-    fn start(profile: Arc<ConnectionProfile>, paths: &AppPaths, tun: bool) -> io::Result<Self> {
+    fn start(
+        profile: Arc<ConnectionProfile>,
+        paths: &AppPaths,
+        tun: bool,
+        adapters: Arc<AdapterCache>,
+    ) -> io::Result<Self> {
         let cancel = CancellationToken::new();
         let child = cancel.clone();
         let journal = paths.journal.clone();
@@ -609,14 +628,35 @@ impl Job {
                 if child.is_cancelled() {
                     return Ok(());
                 }
-                let runtime = tokio::runtime::Builder::new_current_thread()
+                let mut runtime = if tun {
+                    // The tunnel's TCP streams use block_in_place when calling or
+                    // dropping a stream. They require a multi-threaded runtime.
+                    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+                    runtime.worker_threads(2);
+                    runtime
+                } else {
+                    tokio::runtime::Builder::new_current_thread()
+                };
+                let runtime = runtime
                     .enable_all()
                     .build()
                     .map_err(SessionError::permanent)?;
+                if tun {
+                    adapters.prepare().map_err(SessionError::permanent)?;
+                }
+                let wlan_started = Instant::now();
                 let mut wlan =
                     WlanSession::start(&profile, &wlan_journal).map_err(SessionError::retryable)?;
+                if tun {
+                    timing("WLAN request", wlan_started.elapsed());
+                }
                 let session = runtime.block_on(run_session(
-                    &profile, &wlan, journal, tun, &child, publisher,
+                    &profile,
+                    &wlan,
+                    journal,
+                    tun.then_some(adapters.as_ref()),
+                    &child,
+                    publisher,
                 ));
                 match wlan.stop() {
                     Ok(()) => session,
@@ -664,7 +704,7 @@ async fn run_session(
     profile: &ConnectionProfile,
     wlan: &WlanSession,
     journal: PathBuf,
-    use_tun: bool,
+    adapters: Option<&AdapterCache>,
     cancel: &CancellationToken,
     publisher: mpsc::Sender<SessionUpdate>,
 ) -> Result<(), SessionError> {
@@ -696,14 +736,22 @@ async fn run_session(
         }
     }
 
+    if adapters.is_some() {
+        timing("WLAN association and direct route", start.elapsed());
+    }
     update(&publisher, "Wi-Fi ready · checking PAC and HTTPS", false);
-    let Some(state) = verify(profile, cancel).await? else {
+    let verify_started = Instant::now();
+    let verified = verify(profile, cancel).await;
+    if adapters.is_some() {
+        timing("pre-tunnel PAC and HTTPS", verify_started.elapsed());
+    }
+    let Some(state) = verified? else {
         return Ok(());
     };
     if !state.ready() {
         return Err(SessionError::retryable(health_status(&state)));
     }
-    if use_tun {
+    if adapters.is_some() {
         update(
             &publisher,
             "Wintun · HTTPS verified, checking the Direct route",
@@ -715,10 +763,11 @@ async fn run_session(
         return Ok(());
     }
 
-    if use_tun {
-        let Some(tunnel) = Tunnel::start(address, wlan.index(), cancel, |phase| {
+    if let Some(adapters) = adapters {
+        let Some(tunnel) = Tunnel::start(adapters, address, wlan.index(), cancel, |phase| {
             update(&publisher, phase, false);
         })
+        .await
         .map_err(|error| {
             if error.kind() == io::ErrorKind::NotConnected {
                 SessionError::retryable(error)
@@ -732,13 +781,14 @@ async fn run_session(
         if cancel.is_cancelled() {
             return Ok(());
         }
-        update(
-            &publisher,
-            format!("Wintun active · {}", health_status(&state)),
-            true,
-        );
         let tunnel_cancel = cancel.child_token();
-        let engine = tunnel.run(profile.proxy.address(), &tunnel_cancel);
+        let engine = tunnel.run(profile.proxy.address(), &tunnel_cancel, adapters, || {
+            update(
+                &publisher,
+                format!("Wintun active · {}", health_status(&state)),
+                true,
+            );
+        });
         tokio::pin!(engine);
         tokio::select! {
             biased;

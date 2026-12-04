@@ -12,12 +12,12 @@ rqrr = { version = "0.10", default-features = false }
 pdalink-core.workspace = true
 pdalink-tun = { path = "../pdalink-tun" }
 sha2 = "0.10"
-tun = { version = "0.8", features = ["async"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 tokio.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["compat"] }
+wintun-bindings = { version = "0.7", features = ["async"] }
 tray-icon = { version = "0.26", default-features = false }
 windows = { version = "0.62", features = [
     "Win32_NetworkManagement_IpHelper",
