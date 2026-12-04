@@ -24,6 +24,9 @@ class WifiDirectWatchTest(unittest.TestCase):
         })
         environment.start()
         self.addCleanup(environment.stop)
+        verify = mock.patch.object(client, "verify_registered_wifi_autoconnect")
+        verify.start()
+        self.addCleanup(verify.stop)
         self.bundle = client.ConnectionBundle(
             "wifi-direct", "DIRECT-PD-PdaLink-ABC123", "wpa2-psk", "dummy-password",
             "http://192.168.49.1:8001", "192.168.49.1", 8001,
@@ -54,11 +57,11 @@ class WifiDirectWatchTest(unittest.TestCase):
             self.assertEqual(join.call_count, 1)
             https.assert_not_called()
             self.assertEqual(join.call_args.args[0].uuid, self.registration.uuid)
-            clock.return_value = 16
+            clock.return_value = 2
             join.side_effect = None
             self.assertEqual(instance.reconcile(), 0)
             self.assertEqual(instance.state.mode, "ready")
-            https.assert_called_once_with(self.bundle.host, self.bundle.port)
+            https.assert_called_once_with(self.bundle.host, self.bundle.port, cancelled=mock.ANY)
             autoconnect.assert_called_once_with(self.registration)
             client.save_wifi_direct_registration(client.replace(self.registration, enabled=False))
             self.assertEqual(instance.reconcile(), 0)
@@ -135,6 +138,101 @@ class WifiDirectWatchTest(unittest.TestCase):
                 self.assertEqual(instance.reconcile(), 1)
             down.assert_not_called()
             pac.return_value = ("unreachable", "timed out")
-            for _ in range(3):
+            for _ in range(2):
                 self.assertEqual(instance.reconcile(), 1)
             down.assert_called_once_with(self.registration)
+
+
+    def test_retry_backoff_caps_and_never_expires(self):
+        retry = watcher.DirectRetry()
+        now = 10.0
+        self.assertTrue(retry.ready(now))
+        for expected in (2, 5, 10, 15, 30, *([45] * 100)):
+            retry.failed(now)
+            self.assertEqual(retry.due_at, now + expected)
+            self.assertFalse(retry.ready(now + expected - 0.001))
+            now += expected
+            self.assertTrue(retry.ready(now))
+
+    def test_default_desktop_can_enable_and_disable_registered_wifi(self):
+        client.save_wifi_direct_registration(client.replace(self.registration, enabled=False))
+        config = watcher.WatchConfig(
+            adb="fake-adb", state_file=self.watch_state, no_system_service=True,
+            config_file=self.watch_state.with_name("config.json"),
+        )
+        instance = watcher.PdaLinkWatcher(config, stdout=io.StringIO())
+        self.addCleanup(instance.release_direct_retry)
+        instance.enqueue_action("enable-auto-connect")
+        with (
+            mock.patch.object(instance, "list_devices", return_value=([], watcher.CommandResult(0))),
+            mock.patch.object(client, "wifi_direct_registered_link", return_value=True),
+            mock.patch.object(client, "expected_pdalink_pac_status", return_value=("active", "PAC")),
+            mock.patch.object(client, "check_wifi_proxy_https",
+                              return_value=client.WifiHttpsCheck(200, 200, "0.2", True)),
+            mock.patch.object(client, "deactivate_registered_wifi"),
+            mock.patch.object(client, "set_registered_wifi_autoconnect", return_value=True),
+        ):
+            instance.reconcile()
+            self.assertEqual(instance.reconcile(), 0)
+            self.assertTrue(client.load_wifi_direct_registration().enabled)
+            self.assertEqual(instance.state.health["transport"], "wifi-direct")
+            instance.enqueue_action("disconnect")
+            self.assertEqual(instance.reconcile(), 1)
+            self.assertFalse(client.load_wifi_direct_registration().enabled)
+            self.assertEqual(instance.state.mode, "auto-connect-off")
+
+    def test_only_one_watcher_owns_scans_for_a_registration(self):
+        client.save_wifi_direct_registration(self.registration)
+        config = watcher.WatchConfig(adb="fake-adb", state_file=self.watch_state,
+                                     transport="wifi-direct", no_system_service=True)
+        first = watcher.PdaLinkWatcher(config, stdout=io.StringIO())
+        second = watcher.PdaLinkWatcher(
+            client.replace(config, state_file=self.watch_state.with_name("second.json")), stdout=io.StringIO())
+        self.addCleanup(first.release_direct_retry)
+        self.addCleanup(second.release_direct_retry)
+        with (
+            mock.patch.object(client, "wifi_direct_registered_link", return_value=False),
+            mock.patch.object(client, "join_registered_wifi_direct",
+                              side_effect=client.WifiDirectError("registered group not found")) as join,
+        ):
+            self.assertEqual(first.reconcile(), 1)
+            self.assertEqual(second.reconcile(), 1)
+            join.assert_called_once()
+            first.release_direct_retry()
+            self.assertEqual(second.reconcile(), 1)
+            self.assertEqual(join.call_count, 2)
+
+    def test_system_service_parks_before_scan_and_waits_for_verified_https(self):
+        client.save_wifi_direct_registration(self.registration)
+        config = watcher.WatchConfig(adb="fake-adb", state_file=self.watch_state, transport="wifi-direct")
+        instance = watcher.PdaLinkWatcher(config, stdout=io.StringIO())
+        self.addCleanup(instance.release_direct_retry)
+        instance.active_proxy_url = self.bundle.proxy_url
+        instance.state.service_owned = True
+        events = []
+
+        def park():
+            instance.state.service_owned = False
+            events.append("park")
+
+        def https(*args, **kwargs):
+            events.append("https")
+            return client.WifiHttpsCheck(200, 200, "0.2", True)
+
+        with (
+            mock.patch.object(client, "wifi_direct_registered_link", return_value=False),
+            mock.patch.object(client, "join_registered_wifi_direct", side_effect=lambda *args: events.append("scan")),
+            mock.patch.object(client, "expected_pdalink_pac_status", return_value=("active", "PAC")),
+            mock.patch.object(client, "check_wifi_proxy_https", side_effect=https),
+            mock.patch.object(instance, "stop_service", side_effect=park),
+            mock.patch.object(instance, "start_service", side_effect=lambda **kwargs: events.append("resume") or (True, "")),
+        ):
+            self.assertEqual(instance.reconcile(), 0)
+        self.assertEqual(events, ["park", "scan", "https", "resume"])
+
+    def test_standalone_wifi_direct_system_mode_opt_in(self):
+        parser = watcher.build_parser()
+        proxy = parser.parse_args(["run", "--transport", "wifi-direct"])
+        system = parser.parse_args(["run", "--transport", "wifi-direct", "--system-service"])
+        self.assertTrue(watcher.config_from_args(proxy).no_system_service)
+        self.assertFalse(watcher.config_from_args(system).no_system_service)

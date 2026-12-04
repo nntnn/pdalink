@@ -137,7 +137,7 @@ class FixedGroupReconnectTest(unittest.TestCase):
         }
         calls = []
 
-        def control(_, *args):
+        def control(_, *args, **_kwargs):
             calls.append(args)
             if len(calls) == 1:
                 return client.CommandResult(255)
@@ -160,15 +160,82 @@ class FixedGroupReconnectTest(unittest.TestCase):
                 "7a:46:d4:b5:0b:39\t2462\t-55\t[WPA2-PSK][P2P]\tDIRECT-PD-PdaLink-ABC123"),
         }
         with mock.patch.object(client, "wifi_direct_control",
-                               side_effect=lambda _, *args: client.CommandResult(0, outputs[args])):
+                               side_effect=lambda _, *args, **_kwargs: client.CommandResult(0, outputs[args])):
             self.assertEqual(client.discover_wifi_direct_peer("wlp1s0", self.bundle.ssid), (peer, 2462))
+
+    def test_native_discovery_rejects_same_ssid_at_unregistered_address(self):
+        other_peer = "11:22:33:44:55:66"
+        pinned_peer = "7a:46:d4:b5:8b:39"
+
+        def control(_iface, operation, *args, **_kwargs):
+            if operation == "p2p_peers":
+                return client.CommandResult(0, other_peer + "\n" + pinned_peer)
+            if operation == "p2p_peer":
+                self.assertEqual(args, (pinned_peer,))
+                return client.CommandResult(0, f"oper_ssid={self.bundle.ssid}\noper_freq=2462")
+            self.fail(f"Unexpected P2P command: {operation}")
+
+        with mock.patch.object(client, "wifi_direct_control", side_effect=control):
+            self.assertEqual(client.discover_wifi_direct_peer("wlp1s0", self.bundle.ssid,
+                                                              go_address=pinned_peer), (pinned_peer, 2462))
+
+    def test_managed_scan_matches_exact_ssid_and_ignores_stale_ap(self):
+        path = "/org/freedesktop/NetworkManager/AccessPoint/"
+        rows = [
+            (r"00\:11\:22\:33\:44\:55", "DIRECT-other", path + "1"),
+            (r"10\:22\:33\:44\:55\:66", self.bundle.ssid, path + "2"),
+            (r"10\:22\:33\:44\:55\:77", self.bundle.ssid, path + "3"),
+        ]
+        result = "\n".join(":".join(row) for row in rows)
+        registration = client.replace(self.registration, native=False)
+        with (
+            mock.patch.object(client.time, "clock_gettime", return_value=400),
+            mock.patch.object(client.shutil, "which", return_value="/usr/bin/busctl"),
+            mock.patch.object(client, "run_wifi_command", side_effect=[
+                client.CommandResult(0, result), client.CommandResult(0, "i 330\n"),
+                client.CommandResult(0, "i 401\n")
+            ]) as commands,
+        ):
+            self.assertEqual(client.find_managed_wifi_direct(registration), "10:22:33:44:55:77")
+        self.assertIn("--rescan", commands.call_args_list[0].args[0])
+        self.assertIn(path + "2", commands.call_args_list[1].args[0])
+        self.assertIn(path + "3", commands.call_args_list[2].args[0])
+
+    def test_managed_scan_absent_never_switches_home_profile(self):
+        registration = client.replace(self.registration, native=False)
+        with (
+            mock.patch.object(client, "wifi_direct_registered_link", return_value=False),
+            mock.patch.object(client, "find_managed_wifi_direct",
+                              side_effect=client.WifiDirectError("registered group was not found")),
+            mock.patch.object(client, "deactivate_registered_wifi"),
+            mock.patch.object(client, "activate_connection_with_secret") as activate,
+        ):
+            with self.assertRaisesRegex(client.WifiDirectError, "registered group was not found"):
+                client.join_registered_wifi_direct(registration)
+        activate.assert_not_called()
+
+    def test_cancelled_wifi_command_never_spawns(self):
+        with mock.patch.object(client.subprocess, "Popen") as spawn:
+            with self.assertRaises(client.WifiDirectCancelled):
+                client.run_wifi_command(["nmcli", "device"], 30.0, lambda: True)
+        spawn.assert_not_called()
+
+    def test_active_managed_home_profile_is_saved_for_restore(self):
+        registration = client.replace(self.registration, native=False)
+        client.save_wifi_direct_registration(registration)
+        home_uuid = "04bb8ecc-3c09-4fd7-a030-dc890db2011b"
+        with mock.patch.object(client, "wifi_device_active_uuid", return_value=home_uuid):
+            updated = client.remember_registered_wifi_home(registration)
+        self.assertEqual(updated.previous_uuid, home_uuid)
+        self.assertEqual(client.load_wifi_direct_registration(), updated)
+        self.assertEqual(client.current_wifi_direct_registration(registration), updated)
 
     def test_native_join_configures_nm_before_group_add_psk_never_in_argv(self):
         events = []
         group = "/fi/w1/wpa_supplicant1/Interfaces/1/PersistentGroups/0"
         peer = "7a:46:d4:b5:8b:39"
 
-        def nm(command, *args):
+        def nm(command, *args, **kwargs):
             self.assertNotIn(self.bundle.password, " ".join(command))
             if "up" in command:
                 self.assertIn(self.registration.uuid, command)

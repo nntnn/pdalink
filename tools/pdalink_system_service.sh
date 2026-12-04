@@ -175,7 +175,7 @@ start_service() {
   local root_command_args=()
   mapfile -t root_command_args < <(root_command)
   nohup sudo -n "${root_command_args[@]}" system-start "$@" \
-    --state-file "$STATE_FILE" >>"$LOG_FILE" 2>&1 </dev/null &
+    --state-file "$STATE_FILE" >>"$LOG_FILE" 2>&1 </dev/null 9>&- &
   local pid=$!
   printf '%s\n' "$pid" >"$PID_FILE"
 
@@ -240,6 +240,13 @@ show_logs() {
   cat "$LOG_FILE"
 }
 
+lock_service_change() {
+  prepare_runtime_dir
+  require_command flock
+  exec 9>"$RUNTIME_DIR/pdalink-system.lock"
+  flock -x 9
+}
+
 main() {
   local command="${1:-}"
   if [[ -z "$command" || "$command" == "-h" || "$command" == "--help" ]]; then
@@ -249,12 +256,14 @@ main() {
   shift
   case "$command" in
     start)
+      lock_service_change
       start_service "$@"
       ;;
     status)
       status_service "$@"
       ;;
     stop)
+      lock_service_change
       stop_service "$@"
       ;;
     logs)

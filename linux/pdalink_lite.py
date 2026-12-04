@@ -642,7 +642,9 @@ def activate_connection_with_secret(
         iface: str | None = None,
         timeout: float = 30.0,
         *,
-        by_uuid: bool = False) -> CommandResult:
+        by_uuid: bool = False,
+        bssid: str = "",
+        cancelled=None) -> CommandResult:
     """Activate a Wi-Fi profile without exposing its PSK in process arguments."""
     runtime_dir = os.getenv("XDG_RUNTIME_DIR")
     temp_dir = runtime_dir if runtime_dir and Path(runtime_dir).is_dir() else None
@@ -658,8 +660,14 @@ def activate_connection_with_secret(
         command.append(profile_name)
         if iface:
             command.extend(["ifname", iface])
+        if bssid:
+            command.extend(["ap", bssid])
         command.extend(["passwd-file", str(secret_path)])
-        return authorized_wifi_command(command, timeout) if by_uuid else run_command(command, timeout=timeout)
+        if by_uuid:
+            if cancelled is not None:
+                return authorized_wifi_command(command, timeout, cancelled=cancelled)
+            return authorized_wifi_command(command, timeout)
+        return run_command(command, timeout=timeout)
     finally:
         try:
             secret_path.unlink(missing_ok=True)
@@ -808,6 +816,22 @@ class WifiDirectError(RuntimeError):
     """A failure at an identifiable Wi-Fi Direct connection stage."""
 
 
+class WifiDirectCancelled(WifiDirectError):
+    """The user stopped an in-flight activation or probe."""
+
+
+def check_wifi_direct_cancelled(cancelled) -> None:
+    if cancelled and cancelled():
+        raise WifiDirectCancelled("Wi-Fi Direct connection cancelled")
+
+
+def normalize_go_address(address: str) -> str:
+    address = address.strip().lower()
+    if re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", address) and address != "00:00:00:00:00:00":
+        return address
+    return ""
+
+
 @dataclass(frozen=True)
 class WifiDirectRegistration:
     bundle: ConnectionBundle
@@ -816,6 +840,7 @@ class WifiDirectRegistration:
     native: bool
     enabled: bool = True
     previous_uuid: str = ""
+    go_address: str = ""
 
 
 def wifi_direct_registration_path() -> Path:
@@ -835,15 +860,19 @@ def load_wifi_direct_registration() -> WifiDirectRegistration | None:
         profile_uuid = str(uuid.UUID(record["uuid"]))
         previous = str(uuid.UUID(record["previous_uuid"])) if record["previous_uuid"] else ""
         iface = record["iface"]
+        go_address = record.get("go_address", "")
         if bundle.transport != "wifi-direct" or not re.fullmatch(r"[\w.-]{1,15}", iface):
             raise ValueError("invalid transport or interface")
+        if not isinstance(go_address, str) or (go_address and not normalize_go_address(go_address)):
+            raise ValueError("invalid group owner address")
         if type(record["enabled"]) is not bool or type(record["native"]) is not bool:
             raise ValueError("invalid connection flags")
     except FileNotFoundError:
         return None
     except (OSError, TypeError, KeyError, ValueError) as exc:
         raise WifiDirectError("Cannot read the Wi-Fi Direct registration") from None
-    return WifiDirectRegistration(bundle, profile_uuid, iface, record["native"], record["enabled"], previous)
+    return WifiDirectRegistration(bundle, profile_uuid, iface, record["native"], record["enabled"],
+                                  previous, normalize_go_address(go_address))
 
 
 def save_wifi_direct_registration(registration: WifiDirectRegistration) -> None:
@@ -863,6 +892,7 @@ def save_wifi_direct_registration(registration: WifiDirectRegistration) -> None:
                     "native": registration.native,
                     "enabled": registration.enabled,
                     "previous_uuid": registration.previous_uuid,
+                    "go_address": registration.go_address,
                 }, stream)
             os.replace(filename, path)
         finally:
@@ -942,25 +972,57 @@ def wifi_direct_concurrency(iface: str) -> int:
     raise WifiDirectError(f"Could not determine concurrent Wi-Fi Direct support on {iface}; check iw")
 
 
-def authorized_wifi_command(command: list[str], timeout: float = 5.0) -> CommandResult:
-    result = run_command(command, timeout)
+def run_wifi_command(command: list[str], timeout: float, cancelled=None, input_text=None) -> CommandResult:
+    if cancelled is None:
+        if input_text is not None:
+            return run_command_with_input(command, input_text, timeout)
+        return run_command(command, timeout)
+    check_wifi_direct_cancelled(cancelled)
+    try:
+        with subprocess.Popen(command, text=True, stdin=subprocess.PIPE if input_text is not None else None,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as process:
+            deadline = time.monotonic() + timeout
+            try:
+                while True:
+                    check_wifi_direct_cancelled(cancelled)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return CommandResult(124, "", f"timeout after {timeout:g}s")
+                    try:
+                        stdout, stderr = process.communicate(input=input_text, timeout=min(0.2, remaining))
+                    except subprocess.TimeoutExpired:
+                        input_text = None  # communicate retains the original input across timeouts.
+                        continue
+                    check_wifi_direct_cancelled(cancelled)
+                    return CommandResult(process.returncode, stdout, stderr)
+            finally:
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+    except OSError as exc:
+        return CommandResult(1, "", str(exc))
+
+
+def authorized_wifi_command(command: list[str], timeout: float = 5.0, *, cancelled=None) -> CommandResult:
+    result = run_wifi_command(command, timeout, cancelled)
     if result.returncode and os.geteuid() != 0:
-        # NM emits localized errors. Its exit codes do not distinguish polkit
-        # failures, so retry operations with a stable UUID and noninteractive sudo.
-        return run_command(["sudo", "-n", *command], timeout)
+        # NM emits localized errors. Retry operations with a stable UUID and noninteractive sudo.
+        return run_wifi_command(["sudo", "-n", *command], timeout, cancelled)
     return result
 
 
-def wifi_direct_control(iface: str, *args: str) -> CommandResult:
+def wifi_direct_control(iface: str, *args: str, cancelled=None) -> CommandResult:
     command = ["wpa_cli", "-i", "p2p-dev-" + iface, *args]
 
     def empty_peers(result):
         # wpa_cli returns nonzero with no output when iteration over peers is empty.
         return args[0] == "p2p_peers" and not (result.stdout.strip() or result.stderr.strip())
 
-    result = run_command(command, 3.0)
+    result = run_wifi_command(command, 3.0, cancelled)
     if result.returncode and not empty_peers(result) and os.geteuid() != 0:
-        result = run_command(["sudo", "-n", *command], 3.0)
+        result = run_wifi_command(["sudo", "-n", *command], 3.0, cancelled)
     if empty_peers(result):
         return result
     if result.returncode or result.stdout.strip() in ("FAIL", "UNKNOWN COMMAND"):
@@ -968,28 +1030,33 @@ def wifi_direct_control(iface: str, *args: str) -> CommandResult:
     return result
 
 
-def discover_wifi_direct_peer(iface: str, ssid: str, cancelled=lambda: False) -> tuple[str, int]:
+def wifi_direct_peer_info(iface: str, peer: str, cancelled=None) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in
+                wifi_direct_control(iface, "p2p_peer", peer, cancelled=cancelled).stdout.splitlines()
+                if "=" in line)
+
+
+def discover_wifi_direct_peer(iface: str, ssid: str, cancelled=None, *, go_address: str = "") -> tuple[str, int]:
     def match_peer() -> tuple[str, int] | None:
-        peers = wifi_direct_control(iface, "p2p_peers", "discovered").stdout.splitlines()
-        for peer in peers:
-            if not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", peer):
+        peers = wifi_direct_control(iface, "p2p_peers", "discovered", cancelled=cancelled).stdout.splitlines()
+        for raw_peer in peers:
+            peer = normalize_go_address(raw_peer)
+            if not peer or (go_address and peer != go_address):
                 continue
-            info = dict(line.split("=", 1) for line in
-                        wifi_direct_control(iface, "p2p_peer", peer).stdout.splitlines() if "=" in line)
-            if info.get("oper_ssid") != ssid:
+            info = wifi_direct_peer_info(iface, peer, cancelled)
+            age = info.get("age", "")
+            if info.get("oper_ssid") != ssid or (age.isdigit() and int(age) > 2):
                 continue
             frequency = info.get("oper_freq", "")
             if frequency.isdigit() and int(frequency) > 0:
                 return peer, int(frequency)
-            # A freshly discovered GO can advertise its SSID before wpa
-            # learns its operating channel. Match the same GO in the BSS cache.
-            group_bssid = info.get("interface_addr", "").lower()
+            # The GO may advertise its SSID before wpa learns its operating channel.
+            group_bssid = normalize_go_address(info.get("interface_addr", ""))
             matches = []
-            for line in wifi_direct_control(iface, "scan_results").stdout.splitlines():
+            for line in wifi_direct_control(iface, "scan_results", cancelled=cancelled).stdout.splitlines():
                 fields = line.split("\t", 4)
                 if (len(fields) == 5 and fields[4] == ssid and "[P2P]" in fields[3]
-                        and (not group_bssid or group_bssid == "00:00:00:00:00:00"
-                             or fields[0].lower() == group_bssid)
+                        and (not group_bssid or fields[0].lower() == group_bssid)
                         and fields[1].isdigit() and int(fields[1]) > 0):
                     matches.append(int(fields[1]))
             if len(matches) == 1:
@@ -999,30 +1066,31 @@ def discover_wifi_direct_peer(iface: str, ssid: str, cancelled=lambda: False) ->
     peer = match_peer()
     if peer:
         return peer
-    wifi_direct_control(iface, "p2p_find", "12")
     try:
-        deadline = time.monotonic() + 12.0
-        while time.monotonic() < deadline and not cancelled():
+        wifi_direct_control(iface, "p2p_find", "6", cancelled=cancelled)
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
             peer = match_peer()
             if peer:
                 return peer
-            time.sleep(0.25)
+            # Keep the hardware scan bounded and check cancellation between polls.
+            for _ in range(5):
+                check_wifi_direct_cancelled(cancelled)
+                time.sleep(0.2)
     finally:
         try:
             wifi_direct_control(iface, "p2p_stop_find")
         except WifiDirectError:
             pass
-    if cancelled():
-        raise WifiDirectError("Wi-Fi Direct connection cancelled")
-    raise WifiDirectError("Wi-Fi Direct discovery failed: registered group SSID was not found")
+    raise WifiDirectError("Wi-Fi Direct discovery failed: registered group was not found")
 
 
-def wpa_persistent_group(operation: str, iface: str, **properties) -> str:
+def wpa_persistent_group(operation: str, iface: str, *, cancelled=None, **properties) -> str:
     command = [sys.executable, str(Path(__file__).resolve().with_name("pdalink_wpa.py"))]
     request = json.dumps(dict(operation=operation, iface=iface, **properties)) + "\n"
-    result = run_command_with_input(command, request, 6.0)
+    result = run_wifi_command(command, 6.0, cancelled, request)
     if result.returncode == 77 and os.geteuid() != 0:
-        result = run_command_with_input(["sudo", "-n", *command], request, 6.0)
+        result = run_wifi_command(["sudo", "-n", *command], 6.0, cancelled, request)
     if result.returncode:
         error = re.search(r"wpa_supplicant D-Bus request failed \(([\w.]+)\)", result.stderr)
         detail = error[1] if error else "check system D-Bus access and python3-dbus"
@@ -1128,21 +1196,18 @@ def join_native_wifi_direct(registration: WifiDirectRegistration, cancelled, pee
     bundle = registration.bundle
     if wifi_direct_device_state(p2p_device) < 30:
         raise WifiDirectError("Wi-Fi Direct link unavailable: Wi-Fi or the P2P device is disabled")
-    peer, frequency = peer_info or discover_wifi_direct_peer(iface, bundle.ssid, cancelled)
-    if cancelled():
-        raise WifiDirectError("Wi-Fi Direct connection cancelled")
     profile = authorized_wifi_command(["nmcli", "-e", "no", "-g", "wifi-p2p.peer", "connection",
-                                       "show", "uuid", registration.uuid])
+                                       "show", "uuid", registration.uuid], cancelled=cancelled)
     if profile.returncode:
         raise WifiDirectError("Registered Wi-Fi Direct UUID is unavailable in NetworkManager")
+    profile_peer = normalize_go_address(profile.stdout)
+    go_address = registration.go_address or profile_peer
+    peer, frequency = peer_info or discover_wifi_direct_peer(iface, bundle.ssid, cancelled,
+                                                             go_address=go_address)
+    if not profile_peer or peer != profile_peer or (go_address and peer != go_address):
+        raise WifiDirectError("Discovered group owner does not match the registered Wi-Fi Direct peer")
+    check_wifi_direct_cancelled(cancelled)
     active = wifi_direct_profile_device(registration.uuid)
-    if profile.stdout.strip().lower() != peer.lower():
-        deactivate_registered_wifi(registration, restore=False)
-        active = ""
-        result = authorized_wifi_command(["nmcli", "connection", "modify", "uuid",
-                                          registration.uuid, "wifi-p2p.peer", peer])
-        if result.returncode:
-            raise WifiDirectError("Could not update the registered Wi-Fi Direct peer")
     group = wpa_persistent_group("prepare", iface, ssid=bundle.ssid, password=bundle.password, peer=peer)
     if not re.fullmatch(r"/fi/w1/wpa_supplicant1/Interfaces/\d+/PersistentGroups/\d+", group):
         raise WifiDirectError("Wi-Fi key negotiation: invalid persistent group path")
@@ -1150,27 +1215,27 @@ def join_native_wifi_direct(registration: WifiDirectRegistration, cancelled, pee
         if not active:
             if wifi_device_active_uuid(p2p_device):
                 raise WifiDirectError("Wi-Fi Direct device is in use by another NetworkManager profile")
-            if cancelled():
-                raise WifiDirectError("Wi-Fi Direct connection cancelled")
+            check_wifi_direct_cancelled(cancelled)
             result = authorized_wifi_command(["nmcli", "--wait", "0", "connection", "up", "uuid",
-                                              registration.uuid, "ifname", p2p_device])
+                                              registration.uuid, "ifname", p2p_device], cancelled=cancelled)
             if result.returncode:
                 raise WifiDirectError("Wi-Fi Direct setup/WPS: NetworkManager could not start activation")
         deadline = time.monotonic() + 16.0
-        while time.monotonic() < deadline and not cancelled():
+        while time.monotonic() < deadline:
+            check_wifi_direct_cancelled(cancelled)
             if wifi_direct_profile_device(registration.uuid) == p2p_device and wifi_direct_device_state(p2p_device) == 50:
                 break
             if wifi_direct_registered_link(registration):
                 return
             time.sleep(0.2)
         else:
-            if cancelled():
-                raise WifiDirectError("Wi-Fi Direct connection cancelled")
+            check_wifi_direct_cancelled(cancelled)
             raise WifiDirectError("Wi-Fi Direct setup/WPS: NetworkManager did not reach configuring state")
-        wpa_persistent_group("join", iface, group=group, frequency=frequency)
+        wpa_persistent_group("join", iface, group=group, frequency=frequency, cancelled=cancelled)
         deadline = time.monotonic() + 16.0
         stage = "Wi-Fi key negotiation"
-        while time.monotonic() < deadline and not cancelled():
+        while time.monotonic() < deadline:
+            check_wifi_direct_cancelled(cancelled)
             state = wifi_direct_device_state(p2p_device)
             if 70 <= state <= 100:
                 stage = "Wi-Fi Direct DHCP/IP address assignment"
@@ -1179,8 +1244,7 @@ def join_native_wifi_direct(registration: WifiDirectRegistration, cancelled, pee
             if state in (30, 120):
                 break
             time.sleep(0.2)
-        if cancelled():
-            raise WifiDirectError("Wi-Fi Direct connection cancelled")
+        check_wifi_direct_cancelled(cancelled)
         raise WifiDirectError(f"{stage} failed: no usable route to the group owner")
     finally:
         try:
@@ -1189,10 +1253,65 @@ def join_native_wifi_direct(registration: WifiDirectRegistration, cancelled, pee
             pass
 
 
-def join_registered_wifi_direct(registration: WifiDirectRegistration, cancelled=lambda: False,
-                               peer_info=None) -> None:
-    if cancelled():
-        raise WifiDirectError("Wi-Fi Direct connection cancelled")
+def find_managed_wifi_direct(registration: WifiDirectRegistration, cancelled=None) -> str:
+    """Find the registered SSID while leaving the current managed Wi-Fi up."""
+    iface = registration.iface
+    ssid = registration.bundle.ssid
+    pinned_bssid = ""
+    if registration.go_address:
+        peer, _ = discover_wifi_direct_peer(iface, ssid, cancelled, go_address=registration.go_address)
+        information = wifi_direct_peer_info(iface, peer, cancelled)
+        pinned_bssid = normalize_go_address(information.get("interface_addr", "")) or peer
+    scan_started = int(time.clock_gettime(time.CLOCK_BOOTTIME))
+    result = run_wifi_command(["nmcli", "-t", "-f", "BSSID,SSID,DBUS-PATH", "device", "wifi", "list",
+                               "--rescan", "yes", "ifname", iface], 8.0, cancelled)
+    if result.returncode:
+        raise WifiDirectError("Wi-Fi Direct discovery failed: NetworkManager could not scan")
+    for line in result.stdout.splitlines():
+        fields = split_nmcli_terse(line)
+        if len(fields) != 3 or fields[1] != ssid:
+            continue
+        bssid = normalize_go_address(fields[0])
+        if not bssid or (pinned_bssid and bssid != pinned_bssid):
+            continue
+        # NM can list APs cached from old scans even after a forced scan.
+        # LastSeen uses boot time seconds, rounded down by NetworkManager.
+        if shutil.which("busctl"):
+            seen = run_wifi_command(["busctl", "get-property", "org.freedesktop.NetworkManager", fields[2],
+                                     "org.freedesktop.NetworkManager.AccessPoint", "LastSeen"], 2.0, cancelled)
+            age = re.fullmatch(r"i (-?\d+)\s*", seen.stdout)
+            if not age or int(age[1]) < scan_started - 2:
+                continue
+        return bssid
+    raise WifiDirectError("Wi-Fi Direct discovery failed: registered group was not found")
+
+
+def current_wifi_direct_registration(registration: WifiDirectRegistration) -> WifiDirectRegistration | None:
+    current = load_wifi_direct_registration()
+    # Updating only the restore target does not cancel the same activation.
+    if current and current.enabled and replace(current, previous_uuid=registration.previous_uuid) == registration:
+        return current
+    return None
+
+
+def remember_registered_wifi_home(registration: WifiDirectRegistration) -> WifiDirectRegistration:
+    previous = wifi_device_active_uuid(registration.iface)
+    if not previous or previous in (registration.uuid, registration.previous_uuid):
+        return registration
+    lock = wifi_direct_lock("state")
+    try:
+        current = current_wifi_direct_registration(registration)
+        if current is None:
+            raise WifiDirectCancelled("Wi-Fi Direct connection cancelled")
+        registration = replace(current, previous_uuid=previous)
+        save_wifi_direct_registration(registration)
+        return registration
+    finally:
+        os.close(lock)
+
+
+def join_registered_wifi_direct(registration: WifiDirectRegistration, cancelled=None, peer_info=None) -> None:
+    check_wifi_direct_cancelled(cancelled)
     if wifi_direct_registered_link(registration):
         return
     joined = False
@@ -1200,11 +1319,15 @@ def join_registered_wifi_direct(registration: WifiDirectRegistration, cancelled=
         if registration.native:
             join_native_wifi_direct(registration, cancelled, peer_info)
         else:
+            bssid = find_managed_wifi_direct(registration, cancelled)
+            check_wifi_direct_cancelled(cancelled)
+            registration = remember_registered_wifi_home(registration)
             result = activate_connection_with_secret(registration.uuid, registration.bundle.password,
-                                                     registration.iface, timeout=22.0, by_uuid=True)
+                                                     registration.iface, timeout=22.0, by_uuid=True,
+                                                     bssid=bssid, cancelled=cancelled)
             if result.returncode:
-                device_reason = run_command(
-                    ["nmcli", "-g", "GENERAL.REASON", "device", "show", registration.iface], 3.0)
+                device_reason = run_wifi_command(
+                    ["nmcli", "-g", "GENERAL.REASON", "device", "show", registration.iface], 3.0, cancelled)
                 reason = re.match(r"\d+", device_reason.stdout.strip())
                 reason_code = int(reason[0]) if reason else 0
                 if reason_code in (5, 6, 15, 16, 17):
@@ -1214,8 +1337,7 @@ def join_registered_wifi_direct(registration: WifiDirectRegistration, cancelled=
                 raise WifiDirectError("NetworkManager could not activate the managed Wi-Fi Direct profile")
             if not wifi_direct_registered_link(registration):
                 raise WifiDirectError("Wi-Fi Direct DHCP/IP address assignment did not install a local route")
-        if cancelled():
-            raise WifiDirectError("Wi-Fi Direct connection cancelled")
+        check_wifi_direct_cancelled(cancelled)
         joined = True
     finally:
         if not joined:
@@ -1231,7 +1353,12 @@ def register_wifi_direct(bundle: ConnectionBundle, iface: str | None) -> WifiDir
              and previous.native == native)
     peer_info = None
     if native and (not reuse or not wifi_direct_registered_link(previous)):
-        peer_info = discover_wifi_direct_peer(iface, bundle.ssid)
+        address = previous.go_address if reuse else ""
+        if reuse and not address:
+            old_profile = run_command(["nmcli", "-e", "no", "-g", "wifi-p2p.peer", "connection",
+                                       "show", "uuid", previous.uuid], 3.0)
+            address = normalize_go_address(old_profile.stdout)
+        peer_info = discover_wifi_direct_peer(iface, bundle.ssid, go_address=address)
         if channels == 1:
             device = run_command(["iw", "dev", iface, "info"], 3.0)
             managed_frequency = re.search(r"channel \d+ \((\d+) MHz\)", device.stdout)
@@ -1247,13 +1374,18 @@ def register_wifi_direct(bundle: ConnectionBundle, iface: str | None) -> WifiDir
     if reuse:
         if previous.bundle.password != bundle.password:
             deactivate_registered_wifi(previous, restore=False)
-        registration = replace(previous, bundle=bundle, enabled=True)
+        current_home = wifi_device_active_uuid(iface) if not native else ""
+        if not current_home or current_home == previous.uuid:
+            current_home = previous.previous_uuid
+        registration = replace(previous, bundle=bundle, enabled=True, previous_uuid=current_home,
+                               go_address=peer_info[0] if peer_info else previous.go_address)
     else:
         profile_uuid = str(uuid.uuid4())
         previous_uuid = "" if native else wifi_device_active_uuid(iface)
         if previous and previous_uuid == previous.uuid:
             previous_uuid = previous.previous_uuid
-        registration = WifiDirectRegistration(bundle, profile_uuid, iface, native, previous_uuid=previous_uuid)
+        registration = WifiDirectRegistration(bundle, profile_uuid, iface, native, previous_uuid=previous_uuid,
+                                              go_address=peer_info[0] if peer_info else "")
         add_registered_wifi_direct_profile(registration, peer_info[0] if peer_info else "")
     try:
         save_wifi_direct_registration(registration)
@@ -1300,8 +1432,23 @@ def verify_registered_wifi_autoconnect(registration: WifiDirectRegistration) -> 
             raise WifiDirectError("Wi-Fi Direct connection cancelled")
         if registration.native:
             disable_legacy_managed_wifi_autoconnect(registration.bundle.ssid)
-        if not set_registered_wifi_autoconnect(registration, True):
-            raise WifiDirectError("Could not enable autoconnect for the native Wi-Fi Direct profile")
+        # The watcher owns discovery, activation, and cancellation. A native NM
+        # retry would bypass its backoff and could outlive a stopped watcher.
+        if not set_registered_wifi_autoconnect(registration, False):
+            raise WifiDirectError("Could not disable independent NetworkManager Wi-Fi Direct autoconnect")
+    finally:
+        os.close(lock)
+
+
+def enable_registered_wifi_direct() -> bool:
+    lock = wifi_direct_lock("state")
+    try:
+        registration = load_wifi_direct_registration()
+        if registration is None:
+            return False
+        if not registration.enabled:
+            save_wifi_direct_registration(replace(registration, enabled=True))
+        return True
     finally:
         os.close(lock)
 
@@ -1467,9 +1614,10 @@ def connect_registered_wifi(bundle: ConnectionBundle, iface: str | None, timeout
                 os.close(lock)
 
             def cancelled():
-                return load_wifi_direct_registration() != registration
+                return current_wifi_direct_registration(registration) is None
 
             join_registered_wifi_direct(registration, cancelled)
+            registration = current_wifi_direct_registration(registration) or registration
             result = (verify_after_connect(bundle.host, (bundle.port,), timeout,
                                            require_https=True, cancelled=cancelled) if verify else 0)
             if result == 0:
@@ -1556,15 +1704,15 @@ class WifiHttpsCheck:
     ok: bool
 
 
-def check_wifi_proxy_https(host: str, port: int, timeout: float = 6.0) -> WifiHttpsCheck:
+def check_wifi_proxy_https(host: str, port: int, timeout: float = 6.0, *, cancelled=None) -> WifiHttpsCheck:
     if shutil.which("curl") is None:
         return WifiHttpsCheck(0, 0, "", False)
-    result = run_command([
+    result = run_wifi_command([
         "curl", "--disable", "--noproxy", "", "--proxy", f"http://{host}:{port}",
         "--silent", "--show-error", "--max-time", str(timeout), "--output", "/dev/null",
         "--write-out", "%{http_connect} %{http_code} %{time_total}",
         WIFI_HTTPS_CHECK_URL,
-    ], timeout + 1)
+    ], timeout + 1, cancelled)
     values = result.stdout.split()
     if len(values) != 3 or not all(value.isdigit() for value in values[:2]):
         return WifiHttpsCheck(0, 0, "", False)
@@ -2143,9 +2291,9 @@ def probe_one(host: str, port: int) -> ProbeResult:
     return ProbeResult(host, port, False, "connected, but PAC proxy line not found", pac)
 
 
-def expected_pdalink_pac_status(host: str, port: int) -> tuple[str, str]:
+def expected_pdalink_pac_status(host: str, port: int, timeout: float = 3.0) -> tuple[str, str]:
     try:
-        pac = request_pac(host, port)
+        pac = request_pac(host, port, timeout=timeout)
     except OSError as exc:
         return "unreachable", str(exc)
     advertised = parse_proxy_from_pac(pac)

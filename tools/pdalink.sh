@@ -1116,10 +1116,8 @@ main() {
           [[ $# -eq 0 ]] || shift
           case "$action" in
             start|stop|status)
-              local endpoint
               require_python
-              endpoint="$("$PYTHON" "$ROOT/linux/pdalink_lite.py" wifi-endpoint)"
-              run bash "$ROOT/tools/pdalink_system_service.sh" "$action" --proxy-url "$endpoint" "$@"
+              run "$PYTHON" "$ROOT/tools/pdalink_watch.py" wifi-tunnel "$action" "$@"
               ;;
             *) fail "unknown wifi tunnel action: $action" ;;
           esac

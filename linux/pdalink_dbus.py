@@ -168,7 +168,7 @@ class PdaLinkDbusServer:
         }
         if method_name == "SetAutoConnect":
             enabled = bool(parameters.unpack()[0])
-            self.on_action("connect-usb" if enabled else "disconnect")
+            self.on_action("enable-auto-connect" if enabled else "disconnect")
             invocation.return_value(None)
             return
         action = actions.get(method_name)

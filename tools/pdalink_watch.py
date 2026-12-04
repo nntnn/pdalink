@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import queue
@@ -117,7 +118,23 @@ class WatchState:
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.updated_at = datetime.now(timezone.utc).isoformat()
-        path.write_text(json.dumps(self.__dict__, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        pdalink_lite.atomic_write_json(path, self.__dict__)
+
+
+@dataclass
+class DirectRetry:
+    """Schedule scans from the end of each attempt, with no attempt limit."""
+
+    due_at: float = 0.0
+    failures: int = 0
+
+    def ready(self, now: float) -> bool:
+        return now >= self.due_at
+
+    def failed(self, now: float) -> None:
+        delays = (2.0, 5.0, 10.0, 15.0, 30.0, 45.0)
+        self.due_at = now + delays[min(self.failures, len(delays) - 1)]
+        self.failures = min(self.failures + 1, len(delays))
 
 
 @dataclass(frozen=True)
@@ -181,6 +198,7 @@ class ServiceCheck:
     running: bool
     healthy: bool
     detail: str
+    proxy_url: str = ""
 
 
 def boottime() -> float:
@@ -292,19 +310,18 @@ class PdaLinkWatcher:
         self.force_hotspot_start = False
         self.action_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
         self.direct_stop_requested = threading.Event()
+        self.stopping = False
         self.direct_registration_uuid = ""
         self.direct_autoconnect_verified = False
         self.direct_https_after = 0.0
+        self.direct_pac_failures = 0
+        self.direct_retry = DirectRetry()
+        self.direct_retry_owner: int | None = None
         self.wake_event = threading.Event()
         self.selected_serial = ""
         self.dbus_server = None
         self.adb_restart_after = 0.0
         self.error_log_after: dict[str, float] = {}
-        self.direct_join_after = 0.0
-        self.direct_join_delay = 15.0
-        self.direct_join_pending_since: float | None = None
-        self.direct_join_attempted = False
-        self.direct_join_missing = False
         self.direct_join_health = ""
 
     def log(self, message: str) -> None:
@@ -469,20 +486,31 @@ class PdaLinkWatcher:
             if action == "resume":
                 self.handle_resume()
                 continue
+            if action == "enable-auto-connect":
+                try:
+                    if self.config.transport in ("wifi-direct", "adb") and not self.config.dry_run:
+                        pdalink_lite.enable_registered_wifi_direct()
+                except (OSError, pdalink_lite.WifiDirectError) as exc:
+                    return False, str(exc)
+                self.reset_direct_join()
+                if self.config.transport == "wifi-direct":
+                    continue
             if action in ("disconnect", "connect-usb", "connect-hotspot"):
                 try:
                     direct = pdalink_lite.load_wifi_direct_registration()
                     if direct and direct.enabled and not self.config.dry_run:
                         pdalink_lite.disable_registered_wifi_direct()
                 except (OSError, pdalink_lite.WifiDirectError) as exc:
-                    return False, str(exc)
+                    if self.config.transport == "wifi-direct":
+                        return False, str(exc)
+                    self.log_error(f"Wi-Fi Direct disconnect: {exc}")
                 finally:
                     self.direct_stop_requested.clear()
                 if self.config.transport == "wifi-direct":
                     continue
             if action == "disconnect":
                 ok, error = self.update_user_config(auto_connect="off")
-            elif action == "connect-usb":
+            elif action in ("connect-usb", "enable-auto-connect"):
                 ok, error = self.update_user_config(auto_connect="on_trusted_connect")
             elif action == "connect-hotspot":
                 ok, error = self.update_user_config(
@@ -673,15 +701,17 @@ class PdaLinkWatcher:
                    and "upstream-device: UNBOUND" not in result.stdout
                    and (not saved_proxy or saved_proxy == self.active_proxy_url))
         detail = safe_detail(result.stderr or result.stdout, "system service status unavailable")
-        return ServiceCheck(running, healthy, detail)
+        return ServiceCheck(running, healthy, detail, saved_proxy)
 
     def service_running(self) -> bool:
         return self.service_check().running
 
-    def start_service(self) -> tuple[bool, str]:
+    def start_service(self, *, require_owned: bool = False) -> tuple[bool, str]:
         if self.config.no_system_service:
             return True, ""
         check = self.service_check()
+        if require_owned and check.running and not self.state.service_owned:
+            return False, "the system service is owned by another PdaLink session"
         if check.healthy:
             self.state.service_owned = bool(self.state.service_owned)
             return True, ""
@@ -695,7 +725,12 @@ class PdaLinkWatcher:
                     "unhealthy system service could not be stopped safely",
                 )
             self.state.service_owned = False
-        result = self.run_write(self.service_args("start"), timeout=60.0)
+        try:
+            result = self.run_write(self.service_args("start"), timeout=60.0)
+        except (KeyboardInterrupt, StopRequested):
+            # The wrapper may already have spawned its adapter when interrupted.
+            self.state.service_owned = not self.config.dry_run
+            raise
         if result.returncode != 0:
             return False, (result.stderr or result.stdout).strip() or "system service start failed"
         self.state.service_owned = not self.config.dry_run
@@ -809,6 +844,10 @@ class PdaLinkWatcher:
     def stop_service(self) -> None:
         if self.config.no_system_service or not self.state.service_owned:
             return
+        check = self.service_check()
+        if check.running and check.proxy_url and check.proxy_url != self.active_proxy_url:
+            self.state.service_owned = False
+            return
         result = self.run_write(self.service_args("stop"), timeout=30.0)
         if result.returncode == 0:
             self.state.service_owned = False
@@ -856,116 +895,31 @@ class PdaLinkWatcher:
             return "wifi-direct"
         return self.config.transport
 
-    def direct_ready(self) -> bool:
-        config = pdalink_lite.SystemRouteConfig(
-            "pdalink0", "10.66.0.2/24", 1500, (), DIRECT_PROXY_URL)
-        try:
-            pdalink_lite.proxy_upstream_device(config)
-        except (OSError, ValueError):
-            return False
-        # Bypass ambient desktop proxy settings and require the canonical PAC.
-        try:
-            pac = pdalink_lite.request_pac("192.168.49.1", 8001, timeout=2.0)
-        except OSError:
-            return False
-        expected = ('function FindProxyForURL(url, host) {\n'
-                    '  if (host == "192.168.49.1") return "DIRECT";\n'
-                    '  return "PROXY 192.168.49.1:8001; DIRECT";\n}')
-        return (pac.replace("\r\n", "\n").rstrip("\n") == expected
-                and pdalink_lite.check_wifi_proxy_https("192.168.49.1", 8001, 3.0).ok)
+    def release_direct_retry(self) -> None:
+        if self.direct_retry_owner is not None:
+            os.close(self.direct_retry_owner)
+            self.direct_retry_owner = None
+
+    def owns_direct_retry(self) -> bool:
+        if self.direct_retry_owner is None:
+            try:
+                self.direct_retry_owner = pdalink_lite.wifi_direct_lock("reconnect", blocking=False)
+            except BlockingIOError:
+                return False
+        return True
 
     def reset_direct_join(self) -> None:
-        self.direct_join_after = 0.0
-        self.direct_join_delay = 15.0
-        self.direct_join_pending_since = None
-        self.direct_join_attempted = False
-        self.direct_join_missing = False
+        self.release_direct_retry()
         self.direct_join_health = ""
         self.direct_https_after = 0.0
         self.direct_pac_failures = 0
         self.direct_autoconnect_verified = False
+        self.direct_retry = DirectRetry()
 
-    def allow_legacy_managed_join(self, iface: str) -> bool:
-        try:
-            return pdalink_lite.wifi_direct_concurrency(pdalink_lite.wifi_direct_interface(iface or None)) == 0
-        except pdalink_lite.WifiDirectError:
-            return False
-
-    def join_direct(self) -> None:
-        """Recover the imported NM profile without interrupting a fresh activation."""
-        now = self.boot_clock()
-        if now < self.direct_join_after:
-            self.direct_join_health = "backoff"
-            return
-        profile = pdalink_lite.WIFI_DIRECT_PROFILE_NAME
-        profiles = self.run_read(["nmcli", "-t", "-f", "NAME", "connection", "show"], 5.0)
-        if profiles.returncode:
-            self.direct_join_health = "failed"
-            self.log_error("direct-join: failed: " + safe_detail(profiles.stderr, "cannot list profiles"))
-            self.direct_join_after = self.boot_clock() + self.direct_join_delay
-            self.direct_join_delay = min(120.0, self.direct_join_delay * 2)
-            return
-        if profile not in profiles.stdout.splitlines():
-            if not self.direct_join_missing:
-                self.log("direct-join: profile missing")
-            self.direct_join_missing = True
-            self.direct_join_health = "missing"
-            return
-        self.direct_join_missing = False
-        active = self.run_read(
-            ["nmcli", "-t", "-f", "NAME,DEVICE,STATE", "connection", "show", "--active"], 5.0)
-        if active.returncode:
-            # Do not disrupt an activation whose state we could not establish.
-            self.direct_join_health = "failed"
-            self.log_error("direct-join: failed: " + safe_detail(active.stderr, "cannot read active profiles"))
-            self.direct_join_after = self.boot_clock() + self.direct_join_delay
-            self.direct_join_delay = min(120.0, self.direct_join_delay * 2)
-            return
-        iface = ""
-        pending = False
-        for line in active.stdout.splitlines():
-            fields = pdalink_lite.split_nmcli_terse(line)
-            if len(fields) != 3 or fields[0] != profile:
-                continue
-            iface = fields[1] if fields[1] != "--" else ""
-            if fields[2] == "activated":
-                self.direct_join_pending_since = None
-                self.direct_join_health = "ok"
-                return
-            pending = True
-        if pending and not self.direct_join_attempted:
-            if self.direct_join_pending_since is None:
-                self.direct_join_pending_since = now
-            if now - self.direct_join_pending_since < self.direct_join_delay:
-                self.direct_join_health = "backoff"
-                return
-        else:
-            self.direct_join_pending_since = None
-        if not self.allow_legacy_managed_join(iface):
-            self.direct_join_health = "registration-required"
-            self.log_error("direct-join: import the connection URI to use native Wi-Fi Direct")
-            return
-        self.log_error("direct-join: concurrent P2P unsupported; managed join will drop home Wi-Fi")
-        command = ["nmcli", "--wait", "20", "connection", "up", profile]
-        if iface:
-            command.extend(["ifname", iface])
-        self.log("direct-join: activating " + profile)
-        result = self.run_write(command, 25.0)
-        self.direct_join_attempted = True
-        # Measure from completion so a timeout still leaves NM time to settle.
-        self.direct_join_after = self.boot_clock() + self.direct_join_delay
-        self.direct_join_delay = min(120.0, self.direct_join_delay * 2)
-        self.direct_join_pending_since = None
-        self.direct_join_health = "ok" if result.returncode == 0 else "failed"
-        if result.returncode == 0:
-            self.log("direct-join: ok")
-        else:
-            self.log("direct-join: failed: " + safe_detail(result.stderr, "activation failed"))
-
-    def switch_proxy(self, target: str) -> bool:
+    def switch_proxy(self, target: str, *, manage_service: bool = True) -> bool:
         if target == self.active_proxy_url:
             return True
-        if not self.config.no_system_service:
+        if manage_service and not self.config.no_system_service:
             check = self.service_check()
             if check.running and not self.state.service_owned:
                 self.log("transport switch refused: service is not watcher-owned")
@@ -980,129 +934,169 @@ class PdaLinkWatcher:
         return True
 
     def reconcile_registered_wifi(self, registration: pdalink_lite.WifiDirectRegistration,
-                                  *, use_system_service: bool = False) -> int:
+                                  *, use_system_service: bool = False, usb_health: str = "") -> int:
         bundle = registration.bundle
         if registration.uuid != self.direct_registration_uuid:
             self.reset_direct_join()
             self.direct_registration_uuid = registration.uuid
-        if not self.switch_proxy(bundle.proxy_url):
+        if not self.switch_proxy(bundle.proxy_url, manage_service=use_system_service):
             return 1
         health = {"wifi_link": "checking", "proxy": "not-checked", "internet": "not-checked",
                   "upstream": "not-checked"}
+        if usb_health:
+            health["usb"] = usb_health
 
         def cancelled():
-            return self.direct_stop_requested.is_set() or pdalink_lite.load_wifi_direct_registration() != registration
+            return (self.stopping or self.direct_stop_requested.is_set()
+                    or pdalink_lite.current_wifi_direct_registration(registration) is None
+                    or (self.config.transport == "adb"
+                        and self.user_config()["auto_connect"] != "on_trusted_connect"))
 
+        def recovering(error: str = "") -> None:
+            if use_system_service:
+                self.stop_service()
+                health["system"] = "cleanup-failed" if self.state.service_owned else "parked"
+            # Log transitions only; each retry updates the deadline without logging.
+            starting = self.state.mode != "recovering-wifi-direct"
+            self.save_state("recovering-wifi-direct", error=error,
+                            error_code="wifi-direct-failed" if error else "", health=health)
+            if starting:
+                self.log("direct-join: recovering" + (": " + error if error else ""))
+
+        owns_retry = False
         try:
-            link = pdalink_lite.wifi_direct_registered_link(registration)
-            if not link:
+            pdalink_lite.check_wifi_direct_cancelled(cancelled)
+            owns_retry = (not self.config.dry_run and self.config.wifi_direct_join != "never"
+                          and self.owns_direct_retry())
+            if not self.direct_autoconnect_verified and owns_retry:
+                # Migrate old native profiles before the first scan in an outage.
+                pdalink_lite.verify_registered_wifi_autoconnect(registration)
+                self.direct_autoconnect_verified = True
+            if not pdalink_lite.wifi_direct_registered_link(registration):
                 self.direct_https_after = 0.0
                 self.direct_pac_failures = 0
                 health["wifi_link"] = "down"
-                backoff = self.boot_clock() < self.direct_join_after
-                self.direct_join_health = "backoff" if backoff else "joining"
-                self.save_state("recovering-wifi-direct", health=health)
-                if use_system_service:
-                    self.stop_service()
-                if backoff or cancelled() or self.config.dry_run:
+                self.direct_join_health = "backoff"
+                recovering(self.state.last_error if self.state.mode == "recovering-wifi-direct" else "")
+                if use_system_service and self.state.service_owned:
+                    return 1  # Retry owned DNS/route cleanup before activation.
+                if not owns_retry or not self.direct_retry.ready(self.boot_clock()):
                     return 1
                 try:
                     lock = pdalink_lite.wifi_direct_lock("join", blocking=False)
                 except BlockingIOError:
-                    return 1  # Registration already owns this activation.
+                    return 1  # Import or another watcher owns the activation.
                 try:
-                    self.log("direct-join: activating UUID " + registration.uuid)
+                    pdalink_lite.check_wifi_direct_cancelled(cancelled)
+                    if not registration.native:
+                        pdalink_lite.deactivate_registered_wifi(registration, strict=True)
                     pdalink_lite.join_registered_wifi_direct(registration, cancelled)
+                    registration = pdalink_lite.current_wifi_direct_registration(registration) or registration
                 finally:
                     os.close(lock)
+
             health["wifi_link"] = "ready"
-            pac, detail = pdalink_lite.expected_pdalink_pac_status(bundle.host, bundle.port)
+            pac, detail = pdalink_lite.expected_pdalink_pac_status(bundle.host, bundle.port, timeout=1.0)
+            pdalink_lite.check_wifi_direct_cancelled(cancelled)
             health["proxy"] = pac
             if pac != "active":
-                self.direct_https_after = 0.0
                 self.direct_pac_failures += 1
-                if pac == "unreachable" and self.direct_pac_failures >= 3 and not cancelled():
-                    # NetworkManager can still report activated and retain the old
-                    # route across a GO restart. Recycle only this owned profile.
-                    try:
-                        lock = pdalink_lite.wifi_direct_lock("join", blocking=False)
-                    except BlockingIOError:
-                        pass
-                    else:
-                        try:
-                            pdalink_lite.deactivate_registered_wifi(registration)
-                            self.direct_pac_failures = 0
-                        finally:
-                            os.close(lock)
                 raise pdalink_lite.WifiDirectError("Direct proxy listener/PAC: " + detail)
             self.direct_pac_failures = 0
             health["proxy"] = "ready"
             if self.boot_clock() >= self.direct_https_after:
-                result = pdalink_lite.check_wifi_proxy_https(bundle.host, bundle.port)
+                if not self.direct_retry.ready(self.boot_clock()):
+                    recovering(self.state.last_error)
+                    return 1
+                result = pdalink_lite.check_wifi_proxy_https(bundle.host, bundle.port, cancelled=cancelled)
                 health["upstream"] = "ready" if result.connect == 200 else "unreachable"
                 health["internet"] = "ready" if result.ok else "unreachable"
                 if not result.ok:
                     raise pdalink_lite.WifiDirectError(
                         f"Direct HTTPS request failed (CONNECT={result.connect:03d} HTTPS={result.http:03d})")
-                self.log(f"direct-verify: CONNECT={result.connect:03d} HTTPS={result.http:03d} "
-                         f"total={result.elapsed}s")
+                if self.state.mode != "ready":
+                    self.log(f"direct-verify: CONNECT={result.connect:03d} HTTPS={result.http:03d} "
+                             f"total={result.elapsed}s")
                 self.direct_https_after = self.boot_clock() + max(2.0, self.config.internet_check_interval)
             else:
                 health.update(internet="ready", upstream="ready")
-            if cancelled():
-                return 1
-            if registration.native and not self.direct_autoconnect_verified and not self.config.dry_run:
-                pdalink_lite.verify_registered_wifi_autoconnect(registration)
-                self.direct_autoconnect_verified = True
-        except (OSError, pdalink_lite.WifiDirectError) as exc:
+            pdalink_lite.check_wifi_direct_cancelled(cancelled)
+        except pdalink_lite.WifiDirectCancelled:
             if use_system_service:
                 self.stop_service()
-            self.direct_join_health = "failed"
-            if self.boot_clock() >= self.direct_join_after:
-                self.direct_join_after = self.boot_clock() + self.direct_join_delay
-                self.direct_join_delay = min(120.0, self.direct_join_delay * 2)
-                self.log_error("direct-join: " + str(exc))
-            self.save_state("recovering-wifi-direct", error=str(exc), error_code="wifi-direct-failed", health=health)
+            return 1
+        except (OSError, pdalink_lite.WifiDirectError) as exc:
+            self.direct_https_after = 0.0
+            self.direct_join_health = "backoff"
+            recovering(str(exc))
+            # A managed connection has replaced the regular Wi-Fi. Restore it
+            # whenever the proxy is unusable, even when NM still shows it up.
+            # For native P2P, recycle stale local links after two failed PACs.
+            restore_managed = not registration.native and health["wifi_link"] == "ready"
+            if owns_retry and (restore_managed or self.direct_pac_failures >= 2):
+                try:
+                    lock = pdalink_lite.wifi_direct_lock("join", blocking=False)
+                except BlockingIOError:
+                    pass
+                else:
+                    try:
+                        if not cancelled():
+                            pdalink_lite.deactivate_registered_wifi(registration)
+                            self.direct_pac_failures = 0
+                    finally:
+                        os.close(lock)
+            if self.direct_retry.ready(self.boot_clock()):
+                self.direct_retry.failed(self.boot_clock())
             return 1
 
         self.direct_join_health = "ok"
-        self.direct_join_after = 0.0
-        self.direct_join_delay = 2.0
-        ok, error = self.start_service() if use_system_service else (True, "")
+        self.direct_retry = DirectRetry()
+        ok, error = self.start_service(require_owned=True) if use_system_service else (True, "")
+        if cancelled():
+            if use_system_service:
+                self.stop_service()
+            return 1
         health["system"] = ("ready" if use_system_service else "not-requested") if ok else "error"
-        if self.save_state("ready" if ok else "service-start-failed", error=error, health=health):
-            if ok:
-                self.log("ready: wifi-direct -> " + bundle.proxy_url)
+        if self.save_state("ready" if ok else "service-start-failed", error=error, health=health) and ok:
+            self.log("ready: wifi-direct -> " + bundle.proxy_url)
         return 0 if ok else 1
 
+    def direct_registration_for_usb(self) -> pdalink_lite.WifiDirectRegistration | None:
+        try:
+            return pdalink_lite.load_wifi_direct_registration()
+        except pdalink_lite.WifiDirectError as exc:
+            self.log_error(f"Wi-Fi Direct registration: {exc}")
+            return None
+
     def reconcile(self) -> int:
-        registration = None
-        if self.config.transport == "wifi-direct" or self.config.wifi_direct_failover:
-            try:
-                registration = pdalink_lite.load_wifi_direct_registration()
-            except pdalink_lite.WifiDirectError as exc:
-                self.save_state("recovering-wifi-direct", error=str(exc), error_code="wifi-direct-failed")
-                return 1
         if self.config.transport == "wifi-direct":
             ok, error = self.process_actions()
             if not ok:
+                self.stop_service()
                 self.save_state("control-failed", error=error, error_code="control-failed")
                 return 1
-            if registration and (self.direct_registration_uuid or registration.enabled):
-                # Disconnect may have changed the registration while processing actions.
+            try:
                 registration = pdalink_lite.load_wifi_direct_registration()
-            if registration and registration.enabled and self.config.wifi_direct_join != "never":
-                return self.reconcile_registered_wifi(registration)
+            except pdalink_lite.WifiDirectError as exc:
+                self.stop_service()
+                self.reset_direct_join()
+                self.save_state("recovering-wifi-direct", error=str(exc), error_code="wifi-direct-failed")
+                return 1
+            if registration and registration.enabled:
+                return self.reconcile_registered_wifi(registration, use_system_service=not self.config.no_system_service)
+            self.stop_service()
             self.reset_direct_join()
             self.direct_registration_uuid = ""
             self.save_state("auto-connect-off", health={"wifi_link": "stopped", "proxy": "not-checked",
                                                         "internet": "not-checked", "upstream": "not-checked"})
-            return 0
-        if (not self.config.wifi_direct_failover or self.config.transport != "adb"
-                or self.user_config()["auto_connect"] != "on_trusted_connect"):
+            return 0 if not self.state.service_owned else 1
+        registration = (self.direct_registration_for_usb()
+                        if self.config.transport == "adb" and self.user_config()["auto_connect"] == "on_trusted_connect"
+                        else None)
+        if not registration or not registration.enabled:
             self.reset_direct_join()
-            if (not self.config.wifi_direct_failover
-                    and not self.switch_proxy(self.config.effective_proxy_url)):
+            self.direct_registration_uuid = ""
+            if not self.switch_proxy(self.config.effective_proxy_url, manage_service=False):
                 return 1
             return self.reconcile_adb()
         actions_ok, error = self.process_actions()
@@ -1111,8 +1105,7 @@ class PdaLinkWatcher:
                                 "control-failed", stop_android=False)
         if self.user_config()["auto_connect"] != "on_trusted_connect":
             return self.reconcile_adb()
-        if registration:
-            registration = pdalink_lite.load_wifi_direct_registration()
+        registration = self.direct_registration_for_usb()
         usb_url = self.config.effective_proxy_url
         devices, result = self.list_devices()
         device = self.choose_device(devices) if result.returncode == 0 else None
@@ -1139,57 +1132,24 @@ class PdaLinkWatcher:
             self.usb_healthy_since = None
         elif self.usb_healthy_since is None:
             self.usb_healthy_since = now
-        if registration and registration.enabled and self.config.wifi_direct_join != "never":
+        if registration and registration.enabled:
             on_direct = self.active_proxy_url == registration.bundle.proxy_url
             keep_direct = on_direct and self.state.mode == "ready" and usb_ok and (
                 now - self.usb_healthy_since < self.config.usb_return_delay
                 or now - self.transport_since < self.config.transport_min_dwell)
             if not usb_ok or keep_direct:
-                status = self.reconcile_registered_wifi(registration, use_system_service=not self.config.no_system_service)
+                if device is None:
+                    self.remove_forward(self.previous_device())
+                status = self.reconcile_registered_wifi(
+                    registration, use_system_service=self.config.wifi_direct_failover and not self.config.no_system_service,
+                    usb_health="ready" if usb_ok else usb_error)
                 if not usb_ok or status == 0:
                     return status
-            if self.direct_registration_uuid:
-                self.reset_direct_join()
-                self.direct_registration_uuid = ""
-            if not self.switch_proxy(usb_url):
-                return 1
-            return self.reconcile_adb()
-        if registration:
-            # An explicit stop also disables the old name-based fallback.
-            self.reset_direct_join()
-            self.direct_registration_uuid = ""
-            if not self.switch_proxy(usb_url):
-                return 1
-            return self.reconcile_adb()
-        on_direct = self.active_proxy_url == DIRECT_PROXY_URL
-        # USB is preferred initially; returning from Direct needs continuous health
-        # and a minimum dwell. Loss of Direct bypasses the dwell for recovery.
-        direct_ok = self.direct_ready() if on_direct or not usb_ok else False
-        if usb_ok or direct_ok or self.config.wifi_direct_join == "never":
-            self.reset_direct_join()
-        else:
-            self.join_direct()
-        return_usb = usb_ok and (not on_direct or not direct_ok or (
-            now - self.usb_healthy_since >= self.config.usb_return_delay
-            and now - self.transport_since >= self.config.transport_min_dwell))
-        target = usb_url if return_usb or not direct_ok else DIRECT_PROXY_URL
-        if not self.switch_proxy(target):
+        self.reset_direct_join()
+        self.direct_registration_uuid = ""
+        if not self.switch_proxy(usb_url, manage_service=False):
             return 1
-        if target != DIRECT_PROXY_URL:
-            return self.reconcile_adb()
-        if device is None:
-            self.remove_forward(self.previous_device())
-        ok, error = self.start_service()
-        if not ok:
-            return self.cleanup("service-start-failed", device, error,
-                                "system-service-failed", stop_android=False)
-        health = {"proxy": "ready", "system": "ready", "usb": "ready" if usb_ok else usb_error}
-        internet = self.check_internet()
-        if internet:
-            health["internet"] = internet
-        if self.save_state("ready", device, health=health):
-            self.log("ready: wifi-direct -> " + self.active_proxy_url)
-        return 0
+        return self.reconcile_adb()
 
     def reconcile_adb(self) -> int:
         if self.config.transport == "product-usb":
@@ -1494,11 +1454,18 @@ class PdaLinkWatcher:
             print(f"last-error: {self.state.last_error}", file=self.stdout)
         return 0
 
+    def request_stop(self, signum: int, frame) -> None:
+        if self.config.transport != "wifi-direct" and not self.direct_registration_uuid:
+            raise_stop_requested(signum, frame)
+        # Let a finite D-Bus allocation finish so its group handle can be removed.
+        self.stopping = True
+        self.wake_event.set()
+
     def run_loop(self, max_loops: int | None = None) -> int:
         loops = 0
         status = 0
         last_awake = self.boot_clock()
-        previous_handlers = install_stop_signal_handlers()
+        previous_handlers = install_stop_signal_handlers(self.request_stop)
         if self.config.enable_dbus and pdalink_dbus is not None:
             self.dbus_server = pdalink_dbus.PdaLinkDbusServer(
                 state_file=self.config.state_file,
@@ -1508,10 +1475,15 @@ class PdaLinkWatcher:
             self.dbus_server.start()
         try:
             while True:
+                if self.stopping:
+                    raise StopRequested("watcher stopping")
+                self.wake_event.clear()
                 now = self.boot_clock()
                 if loops and now - last_awake > max(10.0, self.config.poll_interval * 5.0):
                     self.handle_resume()
                 status = self.reconcile()
+                if self.stopping:
+                    raise StopRequested("watcher stopping")
                 loops += 1
                 if max_loops is not None and loops >= max_loops:
                     return status
@@ -1519,7 +1491,6 @@ class PdaLinkWatcher:
                 delay = max(0.1, self.config.poll_interval)
                 if self.sleeper is time.sleep:
                     self.wake_event.wait(delay)
-                    self.wake_event.clear()
                 else:
                     self.sleeper(delay)
         except (KeyboardInterrupt, StopRequested):
@@ -1528,22 +1499,23 @@ class PdaLinkWatcher:
             if self.active_transport == "wifi-direct" and (self.direct_registration_uuid
                                                             or self.config.transport == "wifi-direct"):
                 self.stop_service()
-                self.save_state("stopped")
-                return 0
+                self.save_state("stopped", error="system route cleanup failed" if self.state.service_owned else "")
+                return 1 if self.state.service_owned else 0
             devices, _ = self.list_devices()
             device = self.choose_device(devices)
             return self.cleanup("stopped", device)
         finally:
+            self.release_direct_retry()
             if self.dbus_server is not None:
                 self.dbus_server.stop()
             restore_signal_handlers(previous_handlers)
 
 
-def install_stop_signal_handlers() -> dict[int, signal.Handlers]:
+def install_stop_signal_handlers(handler) -> dict[int, signal.Handlers]:
     previous_handlers = {}
-    for signum in (signal.SIGTERM,):
+    for signum in (signal.SIGTERM, signal.SIGINT):
         previous_handlers[signum] = signal.getsignal(signum)
-        signal.signal(signum, raise_stop_requested)
+        signal.signal(signum, handler)
     return previous_handlers
 
 
@@ -1576,7 +1548,10 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--poll-interval", type=float, default=2.0)
     parser.add_argument("--no-start-android", action="store_true")
     parser.add_argument("--no-stop-android", action="store_true")
-    parser.add_argument("--no-system-service", action="store_true")
+    service_mode = parser.add_mutually_exclusive_group()
+    service_mode.add_argument("--no-system-service", action="store_true")
+    service_mode.add_argument("--system-service", action="store_true",
+                              help="enable whole-system routing with the standalone Wi-Fi Direct watcher")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--allow-untrusted", dest="require_trusted", action="store_false")
     parser.add_argument("--trusted-devices-file", type=Path)
@@ -1616,7 +1591,7 @@ def config_from_args(args: argparse.Namespace) -> WatchConfig:
         state_file=args.state_file,
         no_start_android=args.no_start_android,
         no_stop_android=args.no_stop_android,
-        no_system_service=args.no_system_service or args.transport == "wifi-direct",
+        no_system_service=args.no_system_service or (args.transport == "wifi-direct" and not args.system_service),
         dry_run=args.dry_run,
         require_trusted=args.require_trusted,
         trusted_devices_file=args.trusted_devices_file,
@@ -1631,9 +1606,108 @@ def config_from_args(args: argparse.Namespace) -> WatchConfig:
     )
 
 
+def direct_tunnel_pid(pid_file: Path, state_file: Path) -> int | None:
+    try:
+        pid = int(pid_file.read_text())
+        if pid <= 1:
+            return None
+        command = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
+    except (OSError, ValueError):
+        return None
+    expected = [str(Path(__file__).resolve()), "run", "--transport", "wifi-direct",
+                "--system-service", "--no-dbus", "--state-file", str(state_file)]
+    if command[1:len(expected) + 1] == [os.fsencode(argument) for argument in expected]:
+        return pid
+    return None
+
+
+def direct_tunnel_command(args: argparse.Namespace) -> int:
+    runtime = Path(os.getenv("PDALINK_RUNTIME_DIR", str(RUNTIME_DIR)))
+    runtime.mkdir(parents=True, exist_ok=True)
+    pid_file = runtime / "pdalink-wifi-tunnel.pid"
+    state_file = runtime / "pdalink-wifi-tunnel.json"
+    log_file = runtime / "pdalink-wifi-tunnel.log"
+    service_args = args.system_args
+
+    child = None
+    previous_state = state_file.stat().st_mtime_ns if state_file.exists() else None
+    with (runtime / "pdalink-wifi-tunnel.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        pid = direct_tunnel_pid(pid_file, state_file)
+        if args.action == "start" and pid is None:
+            registration = pdalink_lite.load_wifi_direct_registration()
+            if not registration or not registration.enabled:
+                print("Enable automatic connection for a registered Wi-Fi Direct phone first.", file=sys.stderr)
+                return 1
+            command = [sys.executable, str(Path(__file__).resolve()), "run", "--transport", "wifi-direct",
+                       "--system-service", "--no-dbus", "--state-file", str(state_file)]
+            command.extend(f"--system-arg={argument}" for argument in service_args)
+            with log_file.open("w", encoding="utf-8") as log:
+                child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
+                                         stderr=subprocess.STDOUT, start_new_session=True)
+            pid = child.pid
+            pid_file.write_text(f"{pid}\n", encoding="utf-8")
+        elif args.action == "stop" and pid is not None:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    if args.action == "stop":
+        deadline = time.monotonic() + 30.0
+        while direct_tunnel_pid(pid_file, state_file) == pid and pid is not None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if pid is not None and direct_tunnel_pid(pid_file, state_file) == pid:
+            print(f"Wi-Fi Direct tunnel has not stopped. See {log_file}", file=sys.stderr)
+            return 1
+        state = WatchState.load(state_file)
+        if state.service_owned:
+            print(f"Wi-Fi Direct tunnel cleanup is incomplete. See {log_file}", file=sys.stderr)
+            return 1
+        print("Wi-Fi Direct tunnel stopped.")
+        return 0
+
+    if args.action == "start":
+        # Return when routing is ready or the watcher has entered recovery.
+        deadline = time.monotonic() + 45.0
+        detail = "did not become ready"
+        while time.monotonic() < deadline:
+            if direct_tunnel_pid(pid_file, state_file) != pid:
+                break
+            if state_file.exists() and (child is None or state_file.stat().st_mtime_ns != previous_state):
+                state = WatchState.load(state_file)
+                if state.mode in ("ready", "recovering-wifi-direct"):
+                    print(f"Wi-Fi Direct tunnel: {state.mode}")
+                    return 0
+                if state.mode in ("service-start-failed", "control-failed", "auto-connect-off"):
+                    detail = state.last_error or state.mode
+                    break
+            time.sleep(0.1)
+        if child is not None and child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=30.0)
+            except subprocess.TimeoutExpired:
+                detail += "; watcher is still shutting down"
+        print(f"Wi-Fi Direct tunnel: {detail}. See {log_file}", file=sys.stderr)
+        return 1
+
+    state = WatchState.load(state_file)
+    print(f"Wi-Fi Direct tunnel: {state.mode if pid is not None else 'stopped'}", flush=True)
+    print(f"watcher log: {log_file}", flush=True)
+    proxy_url = state.proxy_url or DIRECT_PROXY_URL
+    status = shell_script_command(ROOT / "tools/pdalink_system_service.sh")
+    subprocess.run([*status, "status", "--proxy-url", proxy_url, *service_args], check=False)
+    return 0 if pid is not None else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Watch USB/ADB state and manage the native Linux PdaLink internet path")
     sub = parser.add_subparsers(dest="command")
+
+    tunnel_parser = sub.add_parser("wifi-tunnel", help="manage the registered Wi-Fi Direct system tunnel")
+    tunnel_parser.add_argument("action", choices=("start", "stop", "status"))
+    tunnel_parser.add_argument("system_args", nargs=argparse.REMAINDER)
 
     run_parser = sub.add_parser("run", help="run the watcher loop")
     add_common_args(run_parser)
@@ -1654,7 +1728,16 @@ def main(argv: list[str] | None = None) -> int:
         argv = ["run"]
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "wifi-tunnel":
+        try:
+            return direct_tunnel_command(args)
+        except (OSError, pdalink_lite.WifiDirectError) as exc:
+            print(f"Wi-Fi Direct tunnel: {exc}", file=sys.stderr)
+            return 1
     watcher = PdaLinkWatcher(config_from_args(args))
+    if args.command == "run" and args.transport == "wifi-direct" and args.system_service:
+        # Publish a fresh generation before reconciling a possibly stale state.
+        watcher.save_state("starting", force=True)
     if args.command == "status":
         return watcher.status()
     if args.command == "once":
