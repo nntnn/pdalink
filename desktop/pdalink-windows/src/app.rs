@@ -652,7 +652,7 @@ impl Job {
                 }
                 let session = runtime.block_on(run_session(
                     &profile,
-                    &wlan,
+                    &mut wlan,
                     journal,
                     tun.then_some(adapters.as_ref()),
                     &child,
@@ -702,7 +702,7 @@ impl SessionError {
 
 async fn run_session(
     profile: &ConnectionProfile,
-    wlan: &WlanSession,
+    wlan: &mut WlanSession,
     journal: PathBuf,
     adapters: Option<&AdapterCache>,
     cancel: &CancellationToken,
@@ -759,6 +759,8 @@ async fn run_session(
         );
     }
     assert_direct_route(wlan, address)?;
+    wlan.remember_addressing()
+        .map_err(SessionError::retryable)?;
     if cancel.is_cancelled() {
         return Ok(());
     }

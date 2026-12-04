@@ -2,24 +2,30 @@ use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use pdalink_core::{ConnectionProfile, Security};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
-    ERROR_INVALID_STATE, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, HANDLE,
+    ERROR_ACCESS_DENIED, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_INVALID_STATE, ERROR_NO_DATA,
+    ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, HANDLE,
 };
 use windows::Win32::NetworkManagement::{
     IpHelper::*,
     Ndis::{IF_MAX_STRING_SIZE, NET_LUID_LH},
     WiFi::*,
 };
-use windows::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6};
+use windows::Win32::Networking::WinSock::{
+    ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, IpPrefixOriginDhcp,
+    IpPrefixOriginRouterAdvertisement, MIB_IPPROTO_LOCAL, NlroRouterAdvertisement,
+};
 use windows::Win32::System::Com::CoCreateGuid;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::core::{GUID, PCWSTR};
@@ -35,7 +41,7 @@ pub struct WlanSession {
     journal: PathBuf,
     address: Ipv4Addr,
     profile_installed: bool,
-    routes: DefaultRoutes,
+    network: WlanNetworkSnapshot,
 }
 
 impl WlanSession {
@@ -51,12 +57,18 @@ impl WlanSession {
         let name = format!("PdaLink-Rust-{:032x}", instance.to_u128());
         let xml = profile_xml(profile, &name, &ssid_hex);
         let profile_name: Vec<_> = name.encode_utf16().chain([0]).collect();
+        let address = *profile.proxy.address().ip();
+        let prior_network = NetworkState::capture(index, address)?;
         let snapshot = WlanSnapshot {
             interface: interface.to_u128().to_string(),
             name,
             ssid: profile.ssid.clone(),
-            address: *profile.proxy.address().ip(),
-            routes: DefaultRoutes::capture(&interface)?,
+            address,
+            network: WlanNetworkSnapshot {
+                prior_network: Some(prior_network),
+                leases: Vec::new(),
+                routes: DefaultRoutes::capture(&interface)?,
+            },
         };
         let mut record = tempfile::NamedTempFile::new_in(
             journal
@@ -82,7 +94,7 @@ impl WlanSession {
             journal: journal.to_owned(),
             address: snapshot.address,
             profile_installed: true,
-            routes: snapshot.routes,
+            network: snapshot.network,
         };
         let mut reason = 0;
         // WlanSetProfile copies and protects the per-user profile key before returning.
@@ -117,7 +129,7 @@ impl WlanSession {
                 None,
             )
         })?;
-        session.routes.set(&interface, true)?;
+        session.network.routes.set(&interface, true)?;
         verify_default_routes(&interface)?;
         let params = WLAN_CONNECTION_PARAMETERS {
             wlanConnectionMode: wlan_connection_mode_profile,
@@ -172,21 +184,40 @@ impl WlanSession {
         has_direct_route(self.index, endpoint)
     }
 
+    /// Record this association's exact dynamic addresses before the tunnel
+    /// becomes active so a new recovery process can identify them after a crash.
+    pub fn remember_addressing(&mut self) -> io::Result<()> {
+        let Some(prior) = self.network.prior_network else {
+            return Ok(());
+        };
+        let leases = owned_addressing(self.index, self.address, prior)?;
+        if !self.associated()? || !self.has_direct_route(self.address)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Direct Wi-Fi changed before recording its leased addresses",
+            ));
+        }
+        if leases != self.network.leases {
+            save_leases(&self.journal, &leases)?;
+            self.network.leases = leases;
+        }
+        Ok(())
+    }
+
     pub fn stop(&mut self) -> io::Result<()> {
         if self.profile_installed {
-            let own_connection = self.notification.connected.load(Ordering::Acquire);
             cleanup(
                 &self.client,
                 &self.interface,
-                &self.profile_name,
-                &self.ssid,
+                (&self.profile_name, &self.ssid),
                 self.address,
-                (
-                    own_connection,
-                    self.notification.pending.load(Ordering::Acquire),
-                ),
+                &self.network,
+                &self.journal,
+                WlanObservation {
+                    connected: self.notification.connected.load(Ordering::Acquire),
+                    pending: self.notification.pending.load(Ordering::Acquire),
+                },
             )?;
-            self.routes.set(&self.interface, false)?;
             fs::remove_file(&self.journal)?;
             self.profile_installed = false;
         }
@@ -206,20 +237,45 @@ struct WlanSnapshot {
     name: String,
     ssid: String,
     address: Ipv4Addr,
+    #[serde(flatten)]
+    network: WlanNetworkSnapshot,
+}
+
+#[derive(Deserialize, Serialize)]
+struct WlanNetworkSnapshot {
+    #[serde(default)]
+    prior_network: Option<NetworkState>,
+    #[serde(default)]
+    leases: Vec<LeasedAddress>,
     #[serde(default)]
     routes: DefaultRoutes,
 }
 
-pub fn recover(path: &Path) -> io::Result<()> {
+fn read_snapshot(path: &Path) -> io::Result<Option<WlanSnapshot>> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     if file.metadata()?.len() > 4096 {
         return Err(io::Error::other("Invalid WLAN recovery record"));
     }
-    let snapshot: WlanSnapshot = serde_json::from_reader(file.take(4096))?;
+    serde_json::from_reader(file.take(4096))
+        .map(Some)
+        .map_err(io::Error::other)
+}
+
+fn save_leases(path: &Path, leases: &[LeasedAddress]) -> io::Result<()> {
+    let mut snapshot = read_snapshot(path)?
+        .ok_or_else(|| io::Error::other("WLAN recovery record is unavailable"))?;
+    snapshot.network.leases = leases.to_vec();
+    crate::runtime::replace(path, &serde_json::to_vec(&snapshot)?)
+}
+
+pub fn recover(path: &Path) -> io::Result<()> {
+    let Some(snapshot) = read_snapshot(path)? else {
+        return Ok(());
+    };
     if !snapshot
         .name
         .strip_prefix("PdaLink-Rust-")
@@ -242,53 +298,506 @@ pub fn recover(path: &Path) -> io::Result<()> {
     cleanup(
         &client,
         &interface,
-        &name,
-        snapshot.ssid.as_bytes(),
+        (&name, snapshot.ssid.as_bytes()),
         snapshot.address,
-        (false, false),
+        &snapshot.network,
+        path,
+        WlanObservation::default(),
     )?;
-    snapshot.routes.set(&interface, false)?;
     fs::remove_file(path)
+}
+
+#[derive(Default)]
+struct WlanObservation {
+    connected: bool,
+    pending: bool,
 }
 
 fn cleanup(
     client: &WlanHandle,
     interface: &GUID,
-    profile: &[u16],
-    ssid: &[u8],
+    (profile, ssid): (&[u16], &[u8]),
     address: Ipv4Addr,
-    (association_notified, pending_notified): (bool, bool),
+    before: &WlanNetworkSnapshot,
+    journal: &Path,
+    observed: WlanObservation,
 ) -> io::Result<()> {
-    if !profile_exists(client, interface, profile)? {
-        return Ok(());
-    }
-    let own_connection = match current_connection(client, interface, profile, ssid)? {
-        Some(connected) => connected,
-        // Windows can restrict BSSID-bearing current-connection queries. A
-        // connection notification or the exact Direct route then identifies our WLAN.
-        None => {
-            association_notified
-                || has_direct_route(interface_index(interface)?, address).unwrap_or(false)
-        }
+    let prior_network = before.prior_network;
+    let profile_present = profile_exists(client, interface, profile)?;
+    let index = interface_index(interface)?;
+    let state = interface_state(client, interface)?;
+    let network = NetworkState::capture(index, address)?;
+    let owns_dhcp = network.go_dhcp
+        && prior_network.is_some_and(|prior| !prior.go_dhcp && !prior.ipv4_same_subnet);
+    let current = if profile_present {
+        current_connection(client, interface, profile, ssid)?
+    } else {
+        Some(false)
     };
-    let pending = pending_notified
+    // Some Windows privacy settings restrict current-connection queries.
+    // Use live notifications or the Direct route to identify the connection.
+    let own_connection = current.unwrap_or_else(|| {
+        state == wlan_interface_state_connected
+            && (observed.connected || has_direct_route(index, address).unwrap_or(false))
+    });
+    let pending = profile_present
+        && observed.pending
         && [
             wlan_interface_state_associating,
             wlan_interface_state_authenticating,
             wlan_interface_state_discovering,
         ]
-        .contains(&interface_state(client, interface)?);
+        .contains(&state);
+    let disconnected = state == wlan_interface_state_disconnected;
+    let current_leases = prior_network.map_or_else(
+        || Ok(Vec::new()),
+        |prior| owned_addressing(index, address, prior),
+    )?;
+    let recorded = current_leases
+        .iter()
+        .any(|lease| lease.ip.is_ipv4() && before.leases.contains(lease));
+    let owned_connection =
+        current == Some(true) || own_connection && (observed.connected || recorded);
+    let owns_connected_dhcp = owns_dhcp && owned_connection;
+
+    let mut leases: Vec<_> = before
+        .leases
+        .iter()
+        .copied()
+        .filter(|lease| prior_network.is_some_and(|prior| eligible_lease(*lease, address, prior)))
+        .collect();
+    if owned_connection {
+        // Learn addresses only while the owned link is still current. A
+        // disconnected recovery uses the previously recorded keys verbatim.
+        for lease in current_leases {
+            if !leases.contains(&lease) {
+                leases.push(lease);
+            }
+        }
+        if leases != before.leases {
+            save_leases(journal, &leases)?;
+        }
+    }
+    if owns_connected_dhcp {
+        // Preserve the WLAN disconnect if the DHCP service becomes unavailable.
+        let started = Instant::now();
+        let release = release_ipv4(index);
+        crate::tunnel::timing(
+            if release.is_ok() {
+                "WLAN DHCP lease release"
+            } else {
+                "WLAN DHCP lease release failed"
+            },
+            started.elapsed(),
+        );
+    }
     if own_connection || pending {
         wlan_interface_result("WlanDisconnect", unsafe {
             WlanDisconnect(client.0, interface, None)
         })?;
     }
-    let code = unsafe { WlanDeleteProfile(client.0, interface, PCWSTR(profile.as_ptr()), None) };
-    if code == ERROR_NOT_FOUND.0 {
-        Ok(())
-    } else {
-        wlan_interface_result("WlanDeleteProfile", code)
+
+    let mut check_addresses = disconnected;
+    if own_connection || pending || state == wlan_interface_state_disconnecting {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let state = interface_state(client, interface)?;
+            if state == wlan_interface_state_disconnected {
+                check_addresses = true;
+                break;
+            }
+            if state == wlan_interface_state_connected
+                && current_connection(client, interface, profile, ssid)? == Some(false)
+            {
+                // A different profile took over while Windows disconnected ours.
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Waiting for the Direct Wi-Fi connection to disconnect",
+                ));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
+
+    // Restore the original policy once it cannot re-enable a route from an
+    // active Direct connection, even if stale addresses take longer to disappear.
+    let address_result = if check_addresses && prior_network.is_some() {
+        let remove_result = if let Some(prior) =
+            prior_network.filter(|_| profile_present && !leases.is_empty())
+        {
+            let started = Instant::now();
+            let result =
+                remove_residual_direct_network(client, interface, index, address, prior, &leases);
+            crate::tunnel::timing(
+                if result.is_ok() {
+                    "WLAN residual Direct rows removed"
+                } else {
+                    "WLAN residual Direct row cleanup failed"
+                },
+                started.elapsed(),
+            );
+            result
+        } else {
+            Ok(())
+        };
+        let wait_result = wait_for_dynamic_addresses(
+            client,
+            interface,
+            index,
+            address,
+            NetworkState {
+                go_dhcp: owns_connected_dhcp || prior_network.is_some_and(|prior| !prior.go_dhcp),
+                ipv6: prior_network.is_some_and(|prior| !prior.ipv6),
+                ipv4_same_subnet: false,
+                go_gateway: prior_network.is_some_and(|prior| !prior.go_gateway),
+            },
+        );
+        match wait_result {
+            Ok(()) => remove_result,
+            Err(error) => Err(error),
+        }
+    } else {
+        Ok(())
+    };
+    let route_result = before.routes.set(interface, false);
+    // Keep the temporary profile as ownership evidence if native address
+    // cleanup needs another attempt. Its mode is manual, so it cannot rejoin.
+    route_result.and(address_result)?;
+    if profile_present {
+        let code =
+            unsafe { WlanDeleteProfile(client.0, interface, PCWSTR(profile.as_ptr()), None) };
+        if code == ERROR_NOT_FOUND.0 {
+            Ok(())
+        } else {
+            wlan_interface_result("WlanDeleteProfile", code)
+        }
+    } else {
+        Ok(())
+    }
+}
+
+fn wait_for_dynamic_addresses(
+    client: &WlanHandle,
+    interface: &GUID,
+    index: u32,
+    address: Ipv4Addr,
+    owned_families: NetworkState,
+) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if interface_state(client, interface)? != wlan_interface_state_disconnected {
+            return Ok(());
+        }
+        let current = NetworkState::capture(index, address)?;
+        if !(owned_families.go_dhcp && current.go_dhcp
+            || owned_families.ipv6 && current.ipv6
+            || owned_families.go_gateway && current.go_gateway)
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Waiting for the Direct Wi-Fi address configuration to clear",
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Addressing and GO gateway already present before PdaLink joins.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+struct NetworkState {
+    go_dhcp: bool,
+    ipv6: bool,
+    #[serde(default)]
+    ipv4_same_subnet: bool,
+    #[serde(default)]
+    go_gateway: bool,
+}
+
+impl NetworkState {
+    fn capture(index: u32, endpoint: Ipv4Addr) -> io::Result<Self> {
+        let mut state = Self::default();
+        for row in unicast_rows(index)? {
+            if let Some(ip) = socket_v4(&row.Address) {
+                let direct = prefix_matches_v4(ip, endpoint, row.OnLinkPrefixLength);
+                state.ipv4_same_subnet |= direct;
+                state.go_dhcp |= direct && row.PrefixOrigin == IpPrefixOriginDhcp;
+            } else if let Some(ip) = socket_v6(&row.Address) {
+                state.ipv6 |= !ip.is_unspecified() && !ip.is_unicast_link_local();
+            }
+        }
+        for route in forward_rows(index)? {
+            state.go_gateway |= is_go_gateway(&route, endpoint);
+            state.ipv6 |= unsafe { route.DestinationPrefix.Prefix.si_family } == AF_INET6
+                && route.Origin == NlroRouterAdvertisement;
+        }
+        Ok(state)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct LeasedAddress {
+    ip: IpAddr,
+    prefix: u8,
+}
+
+fn dynamic_address(row: &MIB_UNICASTIPADDRESS_ROW) -> Option<LeasedAddress> {
+    let ip = if row.PrefixOrigin == IpPrefixOriginDhcp {
+        socket_v4(&row.Address).map(IpAddr::V4).or_else(|| {
+            socket_v6(&row.Address)
+                .filter(|ip| !ip.is_unspecified() && !ip.is_unicast_link_local())
+                .map(IpAddr::V6)
+        })
+    } else if row.PrefixOrigin == IpPrefixOriginRouterAdvertisement {
+        socket_v6(&row.Address)
+            .filter(|ip| !ip.is_unspecified() && !ip.is_unicast_link_local())
+            .map(IpAddr::V6)
+    } else {
+        None
+    }?;
+    Some(LeasedAddress {
+        ip,
+        prefix: row.OnLinkPrefixLength,
+    })
+}
+
+fn owned_addressing(
+    index: u32,
+    endpoint: Ipv4Addr,
+    prior: NetworkState,
+) -> io::Result<Vec<LeasedAddress>> {
+    Ok(unicast_rows(index)?
+        .iter()
+        .filter_map(dynamic_address)
+        .filter(|lease| eligible_lease(*lease, endpoint, prior))
+        .collect())
+}
+
+fn eligible_lease(lease: LeasedAddress, endpoint: Ipv4Addr, prior: NetworkState) -> bool {
+    match lease.ip {
+        IpAddr::V4(ip) => {
+            !prior.ipv4_same_subnet
+                && !prior.go_dhcp
+                && ip.is_private()
+                && ip != endpoint
+                && prefix_matches_v4(ip, endpoint, lease.prefix)
+        }
+        IpAddr::V6(ip) => {
+            !prior.ipv6
+                && (1..=128).contains(&lease.prefix)
+                && !ip.is_unspecified()
+                && !ip.is_unicast_link_local()
+                && !ip.is_loopback()
+                && !ip.is_multicast()
+        }
+    }
+}
+
+fn remove_residual_direct_network(
+    client: &WlanHandle,
+    interface: &GUID,
+    index: u32,
+    endpoint: Ipv4Addr,
+    prior: NetworkState,
+    leases: &[LeasedAddress],
+) -> io::Result<()> {
+    let luid = interface_luid(interface)?;
+    let owned_addresses = unicast_rows(index)?
+        .into_iter()
+        .filter(|row| unsafe { row.InterfaceLuid.Value == luid.Value })
+        .filter(|row| dynamic_address(row).is_some_and(|lease| leases.contains(&lease)));
+    // Save route keys before deleting addresses since Windows removes their
+    // on-link routes automatically on some drivers.
+    let owned_routes: Vec<_> = forward_rows(index)?
+        .into_iter()
+        .filter(|row| unsafe { row.InterfaceLuid.Value == luid.Value })
+        .filter(|row| {
+            if !prior.go_gateway && is_go_gateway(row, endpoint) {
+                return !prior.ipv4_same_subnet && leases.iter().any(|lease| lease.ip.is_ipv4());
+            }
+            if let Some(ip) = socket_v4(&row.DestinationPrefix.Prefix) {
+                return row.Protocol == MIB_IPPROTO_LOCAL
+                    && socket_v4(&row.NextHop).is_some_and(|hop| hop.is_unspecified())
+                    && leases.iter().any(|address| {
+                        if let IpAddr::V4(local) = address.ip {
+                            let prefix = row.DestinationPrefix.PrefixLength;
+                            let link_prefix = address.prefix;
+                            let host_bits =
+                                u32::MAX.checked_shr(u32::from(link_prefix)).unwrap_or(0);
+                            prefix_matches_v4(ip, local, link_prefix)
+                                && (prefix == link_prefix
+                                    || prefix == 32
+                                        && (ip == local
+                                            || u32::from(ip) == (u32::from(local) | host_bits)))
+                        } else {
+                            false
+                        }
+                    });
+            }
+            if let Some(ip) = socket_v6(&row.DestinationPrefix.Prefix) {
+                return !prior.ipv6
+                    && (row.Origin == NlroRouterAdvertisement
+                        || row.Protocol == MIB_IPPROTO_LOCAL)
+                    && socket_v6(&row.NextHop).is_some_and(|hop| hop.is_unspecified())
+                    && leases.iter().any(|address| {
+                        if let IpAddr::V6(local) = address.ip {
+                            let prefix = row.DestinationPrefix.PrefixLength;
+                            prefix >= 64
+                                && prefix >= address.prefix
+                                && prefix_matches_v6(ip, local, prefix)
+                        } else {
+                            false
+                        }
+                    });
+            }
+            false
+        })
+        .collect();
+
+    let mut failure = None;
+    for row in owned_addresses {
+        if interface_state(client, interface)? != wlan_interface_state_disconnected {
+            return Ok(());
+        }
+        let status = unsafe { DeleteUnicastIpAddressEntry(&row) };
+        if ![ERROR_NOT_FOUND, ERROR_FILE_NOT_FOUND].contains(&status)
+            && let Err(error) = wlan_result("DeleteUnicastIpAddressEntry", status.0)
+        {
+            failure.get_or_insert(error);
+        }
+    }
+    for row in owned_routes {
+        if interface_state(client, interface)? != wlan_interface_state_disconnected {
+            return Ok(());
+        }
+        let status = unsafe { DeleteIpForwardEntry2(&row) };
+        if ![ERROR_NOT_FOUND, ERROR_FILE_NOT_FOUND].contains(&status)
+            && let Err(error) = wlan_result("DeleteIpForwardEntry2", status.0)
+        {
+            failure.get_or_insert(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+fn is_go_gateway(row: &MIB_IPFORWARD_ROW2, endpoint: Ipv4Addr) -> bool {
+    row.DestinationPrefix.PrefixLength == 0
+        && socket_v4(&row.DestinationPrefix.Prefix).is_some()
+        && socket_v4(&row.NextHop) == Some(endpoint)
+}
+
+fn socket_v4(address: &windows::Win32::Networking::WinSock::SOCKADDR_INET) -> Option<Ipv4Addr> {
+    (unsafe { address.si_family } == AF_INET)
+        .then(|| Ipv4Addr::from(unsafe { address.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes()))
+}
+
+fn socket_v6(address: &windows::Win32::Networking::WinSock::SOCKADDR_INET) -> Option<Ipv6Addr> {
+    (unsafe { address.si_family } == AF_INET6)
+        .then(|| Ipv6Addr::from(unsafe { address.Ipv6.sin6_addr.u.Byte }))
+}
+
+fn prefix_matches_v4(left: Ipv4Addr, right: Ipv4Addr, prefix: u8) -> bool {
+    (1..=32).contains(&prefix) && (u32::from(left) ^ u32::from(right)) >> (32 - prefix) == 0
+}
+
+fn prefix_matches_v6(left: Ipv6Addr, right: Ipv6Addr, prefix: u8) -> bool {
+    (1..=128).contains(&prefix) && (u128::from(left) ^ u128::from(right)) >> (128 - prefix) == 0
+}
+
+fn unicast_rows(index: u32) -> io::Result<Vec<MIB_UNICASTIPADDRESS_ROW>> {
+    let mut table = ptr::null_mut();
+    wlan_result("GetUnicastIpAddressTable", unsafe {
+        GetUnicastIpAddressTable(AF_UNSPEC, &mut table).0
+    })?;
+    if table.is_null() {
+        return Ok(Vec::new());
+    }
+    let _table = MibTable(table.cast());
+    let count = unsafe { (*table).NumEntries } as usize;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let rows: &[MIB_UNICASTIPADDRESS_ROW] =
+        unsafe { slice::from_raw_parts(ptr::addr_of!((*table).Table).cast(), count) };
+    Ok(rows
+        .iter()
+        .copied()
+        .filter(|row| row.InterfaceIndex == index)
+        .collect())
+}
+
+fn forward_rows(index: u32) -> io::Result<Vec<MIB_IPFORWARD_ROW2>> {
+    let mut table = ptr::null_mut();
+    wlan_result("GetIpForwardTable2", unsafe {
+        GetIpForwardTable2(AF_UNSPEC, &mut table).0
+    })?;
+    if table.is_null() {
+        return Ok(Vec::new());
+    }
+    let _table = MibTable(table.cast());
+    let count = unsafe { (*table).NumEntries } as usize;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let rows: &[MIB_IPFORWARD_ROW2] =
+        unsafe { slice::from_raw_parts(ptr::addr_of!((*table).Table).cast(), count) };
+    Ok(rows
+        .iter()
+        .copied()
+        .filter(|row| row.InterfaceIndex == index)
+        .collect())
+}
+
+struct MibTable(*mut c_void);
+
+impl Drop for MibTable {
+    fn drop(&mut self) {
+        unsafe { FreeMibTable(self.0) };
+    }
+}
+
+fn release_ipv4(index: u32) -> io::Result<()> {
+    let mut bytes = 0;
+    let status = unsafe { GetInterfaceInfo(None, &mut bytes) };
+    if status == ERROR_NO_DATA.0 {
+        return Ok(());
+    }
+    if status != ERROR_INSUFFICIENT_BUFFER.0 {
+        wlan_result("GetInterfaceInfo size", status)?;
+    }
+    let header = std::mem::offset_of!(IP_INTERFACE_INFO, Adapter);
+    let capacity = bytes as usize;
+    if capacity < header {
+        return Err(io::Error::other("Invalid IPv4 adapter information size"));
+    }
+    let mut buffer = vec![0u32; capacity.div_ceil(size_of::<u32>())];
+    let table = buffer.as_mut_ptr().cast::<IP_INTERFACE_INFO>();
+    let status = unsafe { GetInterfaceInfo(Some(table), &mut bytes) };
+    if status == ERROR_NO_DATA.0 {
+        return Ok(());
+    }
+    wlan_result("GetInterfaceInfo IPv4 adapters", status)?;
+    let maximum = (capacity - header) / size_of::<IP_ADAPTER_INDEX_MAP>();
+    let count = unsafe { (*table).NumAdapters };
+    let count = usize::try_from(count)
+        .ok()
+        .filter(|count| *count <= maximum)
+        .ok_or_else(|| io::Error::other("Invalid IPv4 adapter count"))?;
+    let rows = unsafe {
+        slice::from_raw_parts(
+            ptr::addr_of!((*table).Adapter).cast::<IP_ADAPTER_INDEX_MAP>(),
+            count,
+        )
+    };
+    if let Some(adapter) = rows.iter().find(|adapter| adapter.Index == index) {
+        wlan_result("IpReleaseAddress", unsafe { IpReleaseAddress(adapter) })?;
+    }
+    Ok(())
 }
 
 fn profile_exists(client: &WlanHandle, interface: &GUID, profile: &[u16]) -> io::Result<bool> {
