@@ -81,6 +81,7 @@ fi
   --java "$GEN_DIR" \
   --min-sdk-version 23 \
   --target-sdk-version 35 \
+  --debug-mode \
   --version-code 1 \
   --version-name 0.1.0 \
   "${LINK_INPUTS[@]}"

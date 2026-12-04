@@ -36,7 +36,7 @@ class AndroidWifiBandContractTest(unittest.TestCase):
         ]
         self.assertNotIn("WifiDirectBand.AUTO", failure_block)
 
-    def test_service_preserves_owned_credentials_and_recreates_only_for_mismatch(self):
+    def test_service_preserves_owned_credentials_when_switching_bands(self):
         self.assertIn("isOwnedWifiGroup(group)", self.service)
         self.assertIn("rejectUnownedWifiGroup()", self.service)
         self.assertIn("loadOrCreateGroupCredentials()", self.service)
@@ -45,7 +45,7 @@ class AndroidWifiBandContractTest(unittest.TestCase):
         self.assertIn('^DIRECT-PD-PdaLink-', (JAVA / 'WifiDirectCredentials.java').read_text())
         self.assertIn('WifiDirectCredentials.valid(ssid, passphrase)', self.service)
         self.assertIn("WifiDirectBand.matchesFrequency(requestedWifiBand, frequencyMhz)", self.service)
-        self.assertIn("recreateGroupForRequestedBand(frequencyMhz)", self.service)
+        self.assertIn('recreateWifiDirectGroup("Switching Wi-Fi Direct from "', self.service)
 
     def test_shutdown_removes_owned_group_before_forgetting_ownership(self):
         shutdown = self.service[self.service.index("public void onDestroy()"):
