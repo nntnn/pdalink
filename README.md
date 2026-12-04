@@ -16,6 +16,9 @@ Install on native Linux:
 For a fresh-machine walkthrough, including LLM-agent instructions and USB
 authorization branches, read `INSTALL.md`.
 
+To connect an iPhone, iPad, Android device, Windows PC, or Linux PC with just
+Wi-Fi and proxy settings, see [client-less setup](docs/CLIENTLESS.md).
+
 Wi-Fi Direct is the recommended Wi-Fi transport for Android 10+ hosts: its
 saved SSID/password survive restart and reboot. For one-time QR onboarding and
 automatic recovery, see [fixed Direct groups](docs/WIFI_DIRECT_FIXED_GROUP.md).
@@ -74,35 +77,44 @@ network, the fastest end-to-end check is:
 ./tools/e2e_smoke.sh
 ```
 
-The wrapper exposes the same Wi-Fi Direct flow without calling the Python
-helper directly:
+### Register a Linux host over Wi-Fi Direct
+
+Start Wi-Fi Direct in the Android app and open its Connection QR. On a Linux
+host prepared for native Wi-Fi Direct, run one of these commands from
+the checkout to import the connection, join the group, and verify HTTPS
+through the phone's proxy.
 
 ```bash
-./tools/pdalink.sh wifi start-android
-./tools/pdalink.sh wifi scan
-./tools/pdalink.sh wifi connect --password 'password-shown-in-android'
+./tools/pdalink.sh connection import --camera
+./tools/pdalink.sh connection import --image /path/to/connection-qr.png
+./tools/pdalink.sh connection import
+```
+
+For the last command, paste the copied URI on standard input. The URI carries
+the Wi-Fi password. Keep it out of shell arguments, terminal transcripts, and
+shared logs. Append `--internet` to apply the verified PAC to GNOME. On other
+desktops, configure proxy-aware apps using the endpoint reported by the CLI.
+
+```bash
 ./tools/pdalink.sh wifi status
-./tools/pdalink.sh wifi test
-./tools/pdalink.sh wifi stop-android
+./tools/pdalink.sh watch run --transport wifi-direct --no-system-service
+./tools/pdalink.sh wifi disconnect
 ```
 
-On Linux desktops using NetworkManager and GNOME, one managed command can join
-the Direct group and apply the PdaLink PAC for proxy-aware desktop apps:
+`wifi status` reports the Direct link, TCP listener, HTTPS through the proxy,
+and upstream reachability. Turn on Auto Connect in the Linux desktop client,
+or use the standalone watcher above. The watcher retries the registered
+network for as long as automatic connection is on, with scans spaced about
+45 seconds apart after the first minute of a long outage. Turn Auto Connect
+off or run `wifi disconnect` to cancel retries. The Direct link uses local
+IPv4 addresses without becoming the default route or DNS provider.
 
-```bash
-./tools/pdalink.sh wifi internet start --password 'password-shown-in-android'
-./tools/pdalink.sh wifi internet status
-./tools/pdalink.sh wifi internet test
-./tools/pdalink.sh wifi internet stop
-```
-
-`wifi internet start` verifies the Direct route and PAC before changing GNOME
-settings. It saves the previous effective proxy values in a user-private state
-file and restores them on `stop`. If the proxy is changed by another tool while
-PdaLink is active, normal stop refuses to overwrite that newer setting; use
-`--force` only for deliberate snapshot recovery. Pass `--keep-wifi` to restore
-the proxy without disconnecting a Direct connection created by the command.
-Non-GNOME desktops can continue to use `wifi env --probe`.
+With concurrent managed Wi-Fi and P2P-client support, the laptop keeps its
+existing Wi-Fi connection. When the radio lacks that combination, a managed
+join replaces the current Wi-Fi connection and the CLI warns before switching.
+While the phone is away, the watcher restores the previous Wi-Fi and scans
+without leaving it.
+See [Linux registration and recovery](docs/WIFI_DIRECT_FIXED_GROUP.md).
 
 For Linux IPv4 TCP/DNS system traffic, join the saved Direct profile and run:
 
@@ -112,24 +124,23 @@ For Linux IPv4 TCP/DNS system traffic, join the saved Direct profile and run:
 ./tools/pdalink.sh wifi tunnel stop
 ```
 
-Refresh the installed root helper after updating this checkout. Non-loopback
-proxy sockets bind to the verified upstream interface, so a lost Wi-Fi route
-cannot send them back into the TUN. The watcher can optionally prefer healthy
-USB and fall back to Direct with `watch run --wifi-direct-failover` or
-`PDALINK_WIFI_DIRECT_FAILOVER=1`; this is off by default. Returning from Direct
-requires 20 seconds of continuous USB health and a 30 second Direct dwell.
-While USB is unavailable, the watcher automatically rejoins the imported
-`pdalink-wifi-direct` NetworkManager profile if Direct is not ready. This can
-switch the laptop Wi-Fi away from another network, including a saved network
-with higher autoconnect priority. Disable rejoining with
-`--wifi-direct-join never` or `PDALINK_WIFI_DIRECT_JOIN=never` to keep passive
+Refresh the installed root helper after updating this checkout. The tunnel
+watcher removes its TUN routes and DNS while the phone is away and restores
+the tunnel after verifying HTTPS through the phone. Non-loopback proxy
+sockets bind to the verified upstream interface. The desktop watcher prefers
+healthy USB and uses the registered Direct proxy when USB is unavailable.
+To use the system tunnel on both paths, run `watch run --wifi-direct-failover`
+or set `PDALINK_WIFI_DIRECT_FAILOVER=1`. Returning from healthy Direct requires
+20 seconds of continuous USB health and a 30 second Direct dwell.
+Use `--wifi-direct-join never` or `PDALINK_WIFI_DIRECT_JOIN=never` for passive
 failover. See [auto-rejoin details](docs/WIFI_DIRECT_FIXED_GROUP.md).
 See [client device tests](docs/CLIENT_DEVICE_TESTS.md) for setup, transport
 selection, outage recovery, Windows Wintun, and Android Always-on VPN checks.
 
 Starting Wi-Fi Direct is additive: the Android USB proxy remains on
 `127.0.0.1:8000` for existing ADB forwards while the Direct proxy listens on
-`192.168.49.1:8001`. `wifi stop-android` removes only the Direct group and
+the group owner's assigned address at port `8001` (typically
+`192.168.49.1:8001`). `wifi stop-android` removes only the Direct group and
 listener; it does not stop the USB proxy. Use the app's `Stop all` action or the
 full Android `STOP` action only when both transports should stop.
 
@@ -246,8 +257,8 @@ still show a "no internet" notification for the Direct SSID because that SSID is
 only the local phone link; it is harmless as long as `wifi status` shows the
 route to `192.168.49.1` on the Wi-Fi interface.
 
-QR-imported Direct profiles enable autoconnect with unlimited retries and disable
-IPv6 on that local link. Start/stop and band changes retain host credentials.
+The watcher handles automatic rejoin for QR-imported Direct profiles, which
+disable IPv6 on the local link. Start/stop and band changes retain host credentials.
 After an explicit credential rotation, import the new Connection QR on each client.
 
 The cross-platform host contract and native helper status are tracked in

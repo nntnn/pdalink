@@ -211,13 +211,13 @@ python3 linux/pdalink_lite.py scan
 Connect:
 
 ```bash
-python3 linux/pdalink_lite.py connect --ssid 'DIRECT-...' --password '...'
+python3 linux/pdalink_lite.py connect --ssid 'DIRECT-...' --ask-password
 ```
 
 Or let the helper pick the strongest visible Android Direct group:
 
 ```bash
-python3 linux/pdalink_lite.py connect-auto --password '...'
+python3 linux/pdalink_lite.py connect-auto --ask-password
 ```
 
 Probe:
@@ -240,21 +240,23 @@ network:
 ./tools/e2e_smoke.sh
 ```
 
-## Linux Managed Wi-Fi Direct Proxy
+## Linux Wi-Fi Direct Proxy
 
-On a NetworkManager + GNOME desktop, connect and apply the PAC in one
-transaction:
+On a NetworkManager + GNOME desktop, join and apply the PAC from the
+Android Connection QR with `./tools/pdalink.sh connection import --camera --internet`.
+For manual password entry, use the equivalent proxy commands below.
 
 ```bash
-./tools/pdalink.sh wifi internet start --password 'password-shown-in-android'
+./tools/pdalink.sh wifi internet start --ask-password
 ./tools/pdalink.sh wifi internet status
 ./tools/pdalink.sh wifi internet test --url https://cloudflare.com/cdn-cgi/trace
 ```
 
 Expected status:
 
-- the active Wi-Fi SSID matches `DIRECT-*`;
-- the route to `192.168.49.1` uses the Wi-Fi interface;
+- the Direct profile matches the registered SSID;
+- the route to the GO uses the P2P group interface or the managed Wi-Fi interface;
+- with concurrent P2P, the default route and DNS stay on the home link;
 - port `8001` serves a PAC advertising `192.168.49.1:8001`;
 - `GNOME managed proxy` reports `state: active`;
 - the HTTPS test returns HTTP content through the Direct proxy.
@@ -332,10 +334,10 @@ curl -v -x http://192.168.49.1:8001 https://example.com/
 curl -v http://192.168.49.1:8001/proxy.pac
 ```
 
-Probe the supported Wi-Fi Direct port list:
+Probe the advertised Wi-Fi Direct port.
 
 ```bash
-python3 linux/pdalink_lite.py probe --ports 8000,8001
+python3 linux/pdalink_lite.py probe --ports 8001
 ```
 
 ## USB Forward Prototype
@@ -370,7 +372,7 @@ Keep the existing USB forward and start Wi-Fi Direct additively:
 ```bash
 ./tools/pdalink.sh usb start --verify
 ./tools/pdalink.sh wifi start-android
-./tools/pdalink.sh wifi connect --password 'password-shown-in-android'
+./tools/pdalink.sh wifi connect --ask-password
 ```
 
 Verify both listeners independently, then issue requests through both at the

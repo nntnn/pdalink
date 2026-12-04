@@ -25,10 +25,10 @@ def test_failover_dwell_and_proxy_health_follow_active_transport(tmp_path):
     w = watch.PdaLinkWatcher(cfg, runner=runner, probe=ok_probe,
         internet_probe=lambda url, timeout: (probes.append(url) or ok_probe(url, timeout)),
         boot_clock=lambda: now[0], stdout=io.StringIO())
-    with mock.patch.object(w, 'direct_ready', return_value=True):
+    with fixtures.registered_direct(tmp_path, w):
         assert w.reconcile() == 0
         assert w.state.health['transport'] == 'wifi-direct'
-        assert probes[-1] == watch.DIRECT_PROXY_URL
+        assert w.state.health['internet'] == 'ready'
         runner.devices = authorized_devices()
         now[0] = 5
         assert w.reconcile() == 0
@@ -50,9 +50,9 @@ def test_failover_dwell_and_proxy_health_follow_active_transport(tmp_path):
 def test_direct_pac_must_match_and_switch_will_not_stop_unowned_service(tmp_path):
     cfg = dataclasses.replace(fixtures.PdaLinkWatchTest().make_config(tmp_path / 'watch.json'), wifi_direct_failover=True)
     w = watch.PdaLinkWatcher(cfg, runner=FakeRunner('', service_running=True), stdout=io.StringIO())
-    with mock.patch.object(lite, 'proxy_upstream_device', return_value='wlan0'), mock.patch.object(
-            lite, 'request_pac', return_value='PROXY 192.168.49.1:8001; evil'):
-        assert not w.direct_ready()
+    with fixtures.registered_direct(tmp_path, w), mock.patch.object(
+            lite, 'expected_pdalink_pac_status', return_value=('untrusted', 'wrong proxy')):
+        assert w.reconcile() == 1
     assert not w.switch_proxy(watch.DIRECT_PROXY_URL)
     assert not any(is_service_call(c, 'stop') for c in w.runner.calls)
 
@@ -80,7 +80,7 @@ def test_usb_probe_failure_selects_direct_and_failed_stop_preserves_old_url(tmp_
     cfg = dataclasses.replace(fixtures.PdaLinkWatchTest().make_config(tmp_path / 'watch.json'), wifi_direct_failover=True)
     runner = FakeRunner(authorized_devices(), 'R3CR406AAGE tcp:18080 tcp:8000\n')
     w = watch.PdaLinkWatcher(cfg, runner=runner, probe=lambda *a: watch.ProxyCheck(False, 'USB PAC down'), stdout=io.StringIO())
-    with mock.patch.object(w, 'direct_ready', return_value=True):
+    with fixtures.registered_direct(tmp_path, w):
         assert w.reconcile() == 0
     assert w.active_transport == 'wifi-direct'
     with mock.patch.object(w, 'stop_service'):  # Simulate failed root-helper cleanup.

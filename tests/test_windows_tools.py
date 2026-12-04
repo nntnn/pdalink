@@ -310,7 +310,7 @@ class WindowsToolScriptTest(unittest.TestCase):
         wrapper = (ROOT / "tools" / "pdalink.sh").read_text()
 
         self.assertIn(
-            "wifi {start-android|stop-android|local-hotspot|scan|connect|status|internet|tunnel|probe|env|curl-test|test|smoke|doctor}",
+            "wifi {start-android|stop-android|local-hotspot|scan|connect|disconnect|status|internet|tunnel|probe|env|curl-test|test|smoke|doctor}",
             wrapper,
         )
         self.assertIn("wifi local-hotspot sync", wrapper)

@@ -14,10 +14,18 @@ The installer bootstraps repo-local Android tools/JDK when needed, builds the
 debug APK, installs the limited privilege helper, and installs the Android app
 automatically when USB debugging is already authorized.
 
+For Wi-Fi Direct registration, open the phone's Connection QR and use
+`./tools/pdalink.sh connection import --camera`. Use
+`./tools/pdalink.sh connection import` to paste the URI privately.
+`./tools/pdalink.sh wifi status` reports the link, listener, HTTPS, and
+upstream. See [registration and recovery](../docs/WIFI_DIRECT_FIXED_GROUP.md).
+
+Manual scan, connection, and diagnostics
+
 ```bash
 python3 linux/pdalink_lite.py scan
-python3 linux/pdalink_lite.py connect --ssid 'DIRECT-...' --password '...'
-python3 linux/pdalink_lite.py connect-auto --password '...'
+python3 linux/pdalink_lite.py connect --ssid 'DIRECT-...' --ask-password
+python3 linux/pdalink_lite.py connect-auto --ask-password
 python3 linux/pdalink_lite.py probe
 python3 linux/pdalink_lite.py doctor --curl-url https://ifconfig.me
 python3 linux/pdalink_lite.py curl-test --url https://ifconfig.me

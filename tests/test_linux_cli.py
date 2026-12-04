@@ -98,7 +98,7 @@ class LinuxCliTest(unittest.TestCase):
             "wlp1s0",
             timeout=30.0,
         )
-        verify.assert_called_once_with("10.111.107.245", (8001,), 2.0)
+        verify.assert_called_once_with("10.111.107.245", (8001,), 2.0, require_https=True)
 
     def test_local_hotspot_secret_is_passed_by_private_file_not_argv(self):
         observed = {}
@@ -416,7 +416,7 @@ class LinuxCliTest(unittest.TestCase):
             self.assertFalse(pin_path.exists())
 
     def test_parse_ports_default(self):
-        self.assertEqual(pdalink_lite.parse_ports(None), (8000, 8001))
+        self.assertEqual(pdalink_lite.parse_ports(None), (8001,))
 
     def test_parse_ports_custom(self):
         self.assertEqual(pdalink_lite.parse_ports("8001, 9000"), (8001, 9000))
@@ -520,30 +520,6 @@ class LinuxCliTest(unittest.TestCase):
         self.assertIsNotNone(connection)
         self.assertEqual(connection.name, "pdalink-wifi-direct")
 
-    def test_update_wifi_direct_profile_secret_updates_saved_profile_by_ssid(self):
-        commands = []
-
-        def fake_run_command(command, timeout):
-            commands.append(command)
-            return pdalink_lite.CommandResult(0, "", "")
-
-        with mock.patch.object(pdalink_lite, "saved_nm_connections", return_value=[
-            pdalink_lite.NmActiveConnection("pdalink-wifi-direct", "802-11-wireless"),
-        ]), mock.patch.object(pdalink_lite, "nmcli_connection_ssid", return_value="DIRECT-PU-HY"), \
-                mock.patch.object(pdalink_lite, "run_command", side_effect=fake_run_command):
-            self.assertTrue(pdalink_lite.update_wifi_direct_profile_secret("DIRECT-PU-HY", "new-passphrase"))
-
-        self.assertEqual(commands, [[
-            "nmcli",
-            "connection",
-            "modify",
-            "pdalink-wifi-direct",
-            "wifi-sec.key-mgmt",
-            "wpa-psk",
-            "wifi-sec.psk",
-            "new-passphrase",
-        ]])
-
     def test_prepare_wifi_direct_profile_adds_local_only_profile_before_activation(self):
         commands = []
 
@@ -557,37 +533,26 @@ class LinuxCliTest(unittest.TestCase):
                 mock.patch.object(pdalink_lite, "run_command", side_effect=fake_run_command):
             profile = pdalink_lite.prepare_wifi_direct_profile("DIRECT-PU-HY", "new-passphrase", "wlp1s0")
 
-        self.assertEqual(profile, "pdalink-wifi-direct")
+        self.assertTrue(profile.startswith("pdalink-wifi-direct-"))
         self.assertEqual(commands[0][:6], ["nmcli", "connection", "add", "type", "wifi", "ifname"])
-        self.assertIn("pdalink-wifi-direct", commands[0])
-        self.assertIn("wifi-sec.psk", commands[0])
+        self.assertIn(profile, commands[0])
+        self.assertNotIn("new-passphrase", commands[0])
+        self.assertNotIn("wifi-sec.psk", commands[0])
         self.assertIn("connection.autoconnect", commands[0])
         self.assertIn("802-11-wireless.cloned-mac-address", commands[0])
         self.assertIn("ipv4.never-default", commands[0])
 
-    def test_connect_uses_prepared_profile_without_post_activation_modify(self):
+    def test_connect_uses_registered_wifi_direct_path(self):
         args = argparse.Namespace(
-            ssid="DIRECT-PU-HY",
-            password="new-passphrase",
-            iface="wlp1s0",
-            verify=False,
-            host="192.168.49.1",
-            ports="8000",
-            verify_timeout=0,
+            ssid="DIRECT-PU-HY", password="new-passphrase", iface="wlp1s0", verify=False,
+            host="192.168.49.1", ports="8001", verify_timeout=0,
         )
-        commands = []
-
-        def fake_run_nmcli(command):
-            commands.append(command)
-            return 0
-
-        with mock.patch.object(pdalink_lite, "prepare_wifi_direct_profile", return_value="pdalink-wifi-direct"), \
-                mock.patch.object(pdalink_lite, "configure_wifi_direct_profile") as configure, \
-                mock.patch.object(pdalink_lite, "run_nmcli", side_effect=fake_run_nmcli):
+        with mock.patch.object(pdalink_lite, "connect_registered_wifi", return_value=(0, None)) as connect:
             self.assertEqual(pdalink_lite.connect(args), 0)
-
-        self.assertEqual(commands, [["connection", "up", "pdalink-wifi-direct", "ifname", "wlp1s0"]])
-        configure.assert_not_called()
+        bundle, iface, _ = connect.call_args.args
+        self.assertEqual(bundle.ssid, args.ssid)
+        self.assertEqual(iface, args.iface)
+        self.assertFalse(connect.call_args.kwargs["verify"])
 
     def test_enable_gnome_wifi_proxy_snapshots_then_applies_pac(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -853,62 +818,43 @@ class LinuxCliTest(unittest.TestCase):
 
         self.assertIsNone(pdalink_lite.active_wifi_direct_network(networks))
 
-    def test_wifi_status_reports_ready_proxy(self):
-        args = argparse.Namespace(
-            host="192.168.49.1",
-            ports="8000,8001",
-            ssid_pattern="DIRECT-",
-            iface=None,
-        )
-        stdout = io.StringIO()
-        with mock.patch.object(pdalink_lite, "tool_statuses", return_value=[
-            pdalink_lite.ToolStatus("nmcli", "/usr/bin/nmcli"),
-            pdalink_lite.ToolStatus("ip", "/usr/sbin/ip"),
-            pdalink_lite.ToolStatus("curl", "/usr/bin/curl"),
-        ]), mock.patch.object(pdalink_lite, "active_wifi_direct_network_from_nmcli", return_value=pdalink_lite.WifiNetwork(
-            "DIRECT-PD-S21", "", -1, in_use=True,
-        )), mock.patch.object(pdalink_lite, "scan_wifi_networks", return_value=[
-            pdalink_lite.WifiNetwork("DIRECT-PD-S21", "WPA2", 80, in_use=True),
-        ]), mock.patch.object(pdalink_lite, "route_info", return_value=pdalink_lite.parse_route_info(
-            "192.168.49.1 dev wlp62s0 src 192.168.49.243 uid 1000 cache"
-        )), mock.patch.object(pdalink_lite, "probe_ports", return_value=[
-            pdalink_lite.ProbeResult("192.168.49.1", 8000, True, "PAC advertises 192.168.49.1:8000"),
-            pdalink_lite.ProbeResult("192.168.49.1", 8001, False, "Connection refused"),
-        ]), redirect_stdout(stdout):
-            self.assertEqual(pdalink_lite.wifi_status(args), 0)
+    def test_wifi_status_distinguishes_listener_from_https_and_upstream(self):
+        args = argparse.Namespace(host="192.168.49.1", ports="8001", ssid_pattern="DIRECT-", iface=None)
+        for https, status in [(pdalink_lite.WifiHttpsCheck(200, 200, "0.2", True), 0),
+                              (pdalink_lite.WifiHttpsCheck(200, 0, "0.2", False), 1)]:
+            stdout = io.StringIO()
+            with self.subTest(status=status), \
+                    mock.patch.object(pdalink_lite, "load_wifi_direct_registration", return_value=None), \
+                    mock.patch.object(pdalink_lite, "active_wifi_direct_network_from_nmcli",
+                        return_value=pdalink_lite.WifiNetwork("DIRECT-PD-S21", "", -1, in_use=True)), \
+                    mock.patch.object(pdalink_lite, "route_info", return_value=pdalink_lite.parse_route_info(
+                        "192.168.49.1 dev wlp62s0 src 192.168.49.243 uid 1000 cache")), \
+                    mock.patch.object(pdalink_lite, "wifi_proxy_listening", return_value=True), \
+                    mock.patch.object(pdalink_lite, "expected_pdalink_pac_status", return_value=("active", "PAC")), \
+                    mock.patch.object(pdalink_lite, "check_wifi_proxy_https", return_value=https), \
+                    redirect_stdout(stdout):
+                self.assertEqual(pdalink_lite.wifi_status(args), status)
+            output = stdout.getvalue()
+            self.assertIn("link: OK DIRECT-PD-S21", output)
+            self.assertIn("route: OK", output)
+            self.assertIn("proxy listener: OK http://192.168.49.1:8001", output)
+            self.assertIn(f"HTTPS through proxy: {'OK' if status == 0 else 'FAIL'}", output)
+            self.assertIn("OK (CONNECT 200)", output)
 
-        output = stdout.getvalue()
-        self.assertIn("transport: wifi-direct (manual)", output)
-        self.assertIn("wifi: OK DIRECT-PD-S21", output)
-        self.assertIn("route: OK", output)
-        self.assertIn("proxy: OK http://192.168.49.1:8000", output)
-        self.assertIn("./tools/pdalink.sh wifi curl-test", output)
-
-    def test_wifi_status_points_to_connect_when_not_on_direct_network(self):
-        args = argparse.Namespace(
-            host="192.168.49.1",
-            ports="8000",
-            ssid_pattern="DIRECT-",
-            iface=None,
-        )
+    def test_wifi_status_points_to_import_when_not_on_direct_network(self):
+        args = argparse.Namespace(host="192.168.49.1", ports="8001", ssid_pattern="DIRECT-", iface=None)
         stdout = io.StringIO()
-        with mock.patch.object(pdalink_lite, "tool_statuses", return_value=[
-            pdalink_lite.ToolStatus("nmcli", "/usr/bin/nmcli"),
-            pdalink_lite.ToolStatus("ip", "/usr/sbin/ip"),
-            pdalink_lite.ToolStatus("curl", "/usr/bin/curl"),
-        ]), mock.patch.object(pdalink_lite, "active_wifi_direct_network_from_nmcli", return_value=None), \
+        with mock.patch.object(pdalink_lite, "load_wifi_direct_registration", return_value=None), \
+                mock.patch.object(pdalink_lite, "active_wifi_direct_network_from_nmcli", return_value=None), \
                 mock.patch.object(pdalink_lite, "scan_wifi_networks", return_value=[
-            pdalink_lite.WifiNetwork("Home", "WPA2", 80, in_use=True),
-        ]), mock.patch.object(pdalink_lite, "route_info", return_value=pdalink_lite.parse_route_info(
-            "192.168.49.1 via 192.168.0.1 dev wlp62s0 src 192.168.0.20 uid 1000 cache"
-        )), mock.patch.object(pdalink_lite, "probe_ports", return_value=[
-            pdalink_lite.ProbeResult("192.168.49.1", 8000, False, "Network unreachable"),
-        ]), redirect_stdout(stdout):
+                    pdalink_lite.WifiNetwork("Home", "WPA2", 80, in_use=True)]), \
+                mock.patch.object(pdalink_lite, "route_info", return_value=pdalink_lite.parse_route_info(
+                    "192.168.49.1 via 192.168.0.1 dev wlp62s0 src 192.168.0.20 uid 1000 cache")), \
+                mock.patch.object(pdalink_lite, "wifi_proxy_listening") as listening, redirect_stdout(stdout):
             self.assertEqual(pdalink_lite.wifi_status(args), 1)
-
-        output = stdout.getvalue()
-        self.assertIn("wifi: MISSING", output)
-        self.assertIn("wifi connect --password", output)
+            listening.assert_not_called()
+        self.assertIn("link: DOWN", stdout.getvalue())
+        self.assertIn("connection import", stdout.getvalue())
 
     def test_parse_adb_forward_list(self):
         forwards = pdalink_lite.parse_adb_forward_list(

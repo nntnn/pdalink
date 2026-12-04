@@ -1,6 +1,8 @@
 package dev.pdalink.prototype;
 
 import android.content.Context;
+import android.system.ErrnoException;
+import android.system.OsConstants;
 import android.util.Log;
 
 import java.io.BufferedInputStream;
@@ -13,6 +15,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -53,6 +56,8 @@ final class HttpProxyServer implements Closeable {
             + "Content-Length: 25\r\n"
             + "Connection: close\r\n\r\n"
             + "PdaLink proxy is at limit").getBytes(StandardCharsets.ISO_8859_1);
+
+    enum StartResult { LISTENING, ADDRESS_NOT_ASSIGNED, FAILED }
 
     interface SocketFactory {
         Socket open(TargetHost host) throws IOException;
@@ -130,28 +135,47 @@ final class HttpProxyServer implements Closeable {
         this.sessionSink = sessionSink;
     }
 
-    void start() {
+    synchronized StartResult start() {
         if (running) {
-            return;
+            return StartResult.LISTENING;
         }
         for (int candidate : candidatePorts) {
+            ServerSocket listener = null;
             try {
-                if (hasBindAddress()) {
-                    serverSocket = new ServerSocket();
-                    serverSocket.bind(new InetSocketAddress(bindAddress, candidate));
-                } else {
-                    serverSocket = new ServerSocket(candidate);
-                }
-                port = candidate;
-                running = true;
-                executor.execute(this::acceptLoop);
-                status("Proxy listening on " + listenHostPort());
-                return;
+                listener = new ServerSocket();
+                listener.bind(hasBindAddress()
+                        ? new InetSocketAddress(bindAddress, candidate)
+                        : new InetSocketAddress(candidate));
             } catch (IOException ex) {
+                closeQuietly(listener);
+                if (addressNotAssigned(ex)) {
+                    // The Wi-Fi Direct interface can be reported before the address is usable.
+                    return StartResult.ADDRESS_NOT_ASSIGNED;
+                }
                 status("Port " + candidate + " unavailable: " + ex.getMessage());
+                continue;
             }
+            serverSocket = listener;
+            port = listener.getLocalPort();
+            running = true;
+            executor.execute(this::acceptLoop);
+            status("Proxy listening on " + listenHostPort());
+            return StartResult.LISTENING;
         }
         status("No proxy port available");
+        return StartResult.FAILED;
+    }
+
+    private static boolean addressNotAssigned(IOException exception) {
+        for (Throwable cause = exception; cause != null; cause = cause.getCause()) {
+            if (cause instanceof ErrnoException) {
+                return ((ErrnoException) cause).errno == OsConstants.EADDRNOTAVAIL;
+            }
+        }
+        // Some Android releases only preserve the errno in the socket exception's message.
+        return exception instanceof SocketException
+                && exception.getMessage() != null
+                && exception.getMessage().contains("EADDRNOTAVAIL");
     }
 
     boolean isRunning() {
@@ -159,7 +183,7 @@ final class HttpProxyServer implements Closeable {
     }
 
     int getPort() {
-        return port;
+        return running ? port : -1;
     }
 
     String listenSummary() {
@@ -191,8 +215,8 @@ final class HttpProxyServer implements Closeable {
     }
 
     private void acceptLoop() {
-        while (running) {
-            try {
+        try {
+            while (running) {
                 Socket client = serverSocket.accept();
                 if (!clientAllowed(client)) {
                     String address = clientAddress(client);
@@ -219,11 +243,14 @@ final class HttpProxyServer implements Closeable {
                     closeQuietly(client);
                     throw ex;
                 }
-            } catch (IOException ex) {
-                if (running) {
-                    status("Accept failed: " + ex.getMessage());
-                }
             }
+        } catch (IOException ex) {
+            if (running) {
+                close();
+                status("Accept failed: " + ex.getMessage());
+            }
+        } finally {
+            close();
         }
     }
 
@@ -563,11 +590,12 @@ final class HttpProxyServer implements Closeable {
 
     private void writePac(OutputStream output, boolean includeBody, Request request) throws IOException {
         String endpoint = pacProxyEndpoint(request);
-        String host = pacProxyHost(endpoint);
-        String pac = "function FindProxyForURL(url, host) {\n"
-                + "  if (host == \"" + jsString(host) + "\") return \"DIRECT\";\n"
-                + "  return \"PROXY " + jsString(endpoint) + "; DIRECT\";\n"
-                + "}\n";
+        String pac = ProxyActions.MODE_WIFI_DIRECT.equals(transport)
+                ? wifiDirectPac(endpoint)
+                : "function FindProxyForURL(url, host) {\n"
+                        + "  if (host == \"" + jsString(pacProxyHost(endpoint)) + "\") return \"DIRECT\";\n"
+                        + "  return \"PROXY " + jsString(endpoint) + "; DIRECT\";\n"
+                        + "}\n";
         byte[] body = pac.getBytes(StandardCharsets.UTF_8);
         output.write(("HTTP/1.1 200 OK\r\n"
                 + "Content-Type: application/x-ns-proxy-autoconfig\r\n"
@@ -577,6 +605,27 @@ final class HttpProxyServer implements Closeable {
             output.write(body);
         }
         output.flush();
+    }
+
+    private String wifiDirectPac(String endpoint) {
+        // Classify names and address literals without client-side DNS lookups.
+        return "function FindProxyForURL(url, host) {\n"
+                + "  host = host.toLowerCase().replace(/\\.$/, '').replace(/^\\[|\\]$/g, '');\n"
+                + "  if (host == \"" + jsString(pacProxyHost(endpoint)) + "\"\n"
+                + "      || (host.indexOf('.') < 0 && host.indexOf(':') < 0)\n"
+                + "      || /\\.(localhost|local|lan|home\\.arpa)$/.test(host) || host == 'home.arpa') {\n"
+                + "    return 'DIRECT';\n"
+                + "  }\n"
+                + "  if (/^(\\d{1,3}\\.){3}\\d{1,3}$/.test(host)\n"
+                + "      && /^(10\\.|127\\.|169\\.254\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|192\\.168\\.)/.test(host)) {\n"
+                + "    return 'DIRECT';\n"
+                + "  }\n"
+                + "  if (/^(f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):/.test(host)\n"
+                + "      || /^(0*:)*:0*1$|^(0*:){7}0*1$/.test(host)) {\n"
+                + "    return 'DIRECT';\n"
+                + "  }\n"
+                + "  return \"PROXY " + jsString(endpoint) + "\";\n"
+                + "}\n";
     }
 
     private void writeResponse(OutputStream output, int code, String reason, String bodyText) throws IOException {
@@ -775,7 +824,10 @@ final class HttpProxyServer implements Closeable {
         }
     }
 
-    private void closeQuietly(Socket socket) {
+    private void closeQuietly(Closeable socket) {
+        if (socket == null) {
+            return;
+        }
         try {
             socket.close();
         } catch (IOException ignored) {
@@ -806,7 +858,7 @@ final class HttpProxyServer implements Closeable {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         running = false;
         if (serverSocket != null) {
             try {
@@ -831,7 +883,8 @@ final class HttpProxyServer implements Closeable {
     }
 
     private String pacProxyEndpoint(Request request) {
-        if (hasBindAddress()) {
+        // An ADB forward may expose a different loopback port on the host.
+        if ("127.0.0.1".equals(bindAddress)) {
             String host = headerValue(request, "host");
             String endpoint = validPacEndpoint(host);
             if (endpoint != null) {

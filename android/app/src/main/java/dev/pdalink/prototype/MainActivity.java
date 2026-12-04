@@ -17,6 +17,7 @@ import android.graphics.Bitmap;
 import android.graphics.Insets;
 import android.hardware.usb.UsbAccessory;
 import android.hardware.usb.UsbManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -43,13 +44,16 @@ import dev.pdalink.shared.PdaLinkConnectionUri;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
-import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
 public class MainActivity extends Activity {
+    static final String ACTION_SHOW_CLIENTLESS = "dev.pdalink.prototype.SHOW_CLIENTLESS";
+    private static final String STATE_CLIENTLESS_PAGE = "clientless_page";
+    private static final String PAC_PATH = "/proxy.pac";
     private static final int PERMISSION_REQUEST = 100;
     private static final int MAX_LOG_CHARS = 16 * 1024;
     private static final String ACTION_PRODUCT_USB_PERMISSION = "dev.pdalink.prototype.PRODUCT_USB_PERMISSION";
@@ -57,6 +61,7 @@ public class MainActivity extends Activity {
     private static final int PAGE_CONNECTIONS = 1;
     private static final int PAGE_DIAGNOSTICS = 2;
     private static final int PAGE_CLIENTS = 3;
+    private static final int PAGE_CLIENTLESS = 4;
 
     private static final class ActiveSessionRow {
         final ProxySessionSnapshot session;
@@ -79,6 +84,7 @@ public class MainActivity extends Activity {
     private View pageConnections;
     private View pageDiagnostics;
     private View pageClients;
+    private View pageClientless;
     private TextView navOverview;
     private TextView navConnections;
     private TextView navDiagnostics;
@@ -124,6 +130,7 @@ public class MainActivity extends Activity {
     private UsbAccessory pendingProductAccessory;
     private String pendingTrustFingerprint = "";
     private ProxyUiState currentUiState = new ProxyUiState.Builder().build();
+    private ProxyUiState clientlessQrState;
     private boolean passwordVisible;
     private boolean syncingSelections;
     private boolean usbSelectionDirty;
@@ -163,6 +170,11 @@ public class MainActivity extends Activity {
         selectedWifiBand = WifiDirectBand.load(this);
         buildUi();
         appendStatus("Ready. USB can run with one Wi-Fi transport.");
+        if (savedInstanceState != null
+                && savedInstanceState.getBoolean(STATE_CLIENTLESS_PAGE)) {
+            showPage(PAGE_CLIENTLESS);
+        }
+        handleClientlessIntent(getIntent());
         handleProductUsbIntent(getIntent());
     }
 
@@ -170,7 +182,21 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        handleClientlessIntent(intent);
         handleProductUsbIntent(intent);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean(STATE_CLIENTLESS_PAGE, currentPage == PAGE_CLIENTLESS);
+    }
+
+    private void handleClientlessIntent(Intent intent) {
+        if (intent != null && ACTION_SHOW_CLIENTLESS.equals(intent.getAction())) {
+            showPage(PAGE_CLIENTLESS);
+            intent.setAction(null);
+        }
     }
 
     @Override
@@ -231,6 +257,7 @@ public class MainActivity extends Activity {
         pageConnections = findViewById(R.id.page_connections);
         pageDiagnostics = findViewById(R.id.page_diagnostics);
         pageClients = findViewById(R.id.page_clients);
+        pageClientless = findViewById(R.id.page_clientless);
         navOverview = findViewById(R.id.nav_overview);
         navConnections = findViewById(R.id.nav_connections);
         navDiagnostics = findViewById(R.id.nav_diagnostics);
@@ -347,6 +374,8 @@ public class MainActivity extends Activity {
         findViewById(R.id.clients_back_button).setOnClickListener(v -> showPage(PAGE_OVERVIEW));
         findViewById(R.id.configure_wifi_button).setOnClickListener(v -> showPage(PAGE_CONNECTIONS));
         findViewById(R.id.error_diagnostics_button).setOnClickListener(v -> showPage(PAGE_DIAGNOSTICS));
+        findViewById(R.id.open_clientless_button).setOnClickListener(v -> showPage(PAGE_CLIENTLESS));
+        findViewById(R.id.clientless_back_button).setOnClickListener(v -> showPage(PAGE_OVERVIEW));
     }
 
     private void configureActions() {
@@ -394,6 +423,9 @@ public class MainActivity extends Activity {
         copyWifiTargetButton.setOnClickListener(v -> copyText(
                 getString(R.string.wifi_target_label), currentUiState.wifiTarget));
         showConnectionQrButton.setOnClickListener(v -> showConnectionQr());
+        findViewById(R.id.clientless_start_button).setOnClickListener(v -> startWifiDirect());
+        findViewById(R.id.clientless_copy_pac_button).setOnClickListener(v -> copyText(
+                getString(R.string.clientless_pac_label), currentUiState.wifiTarget + PAC_PATH));
         revealWifiPasswordButton.setOnClickListener(v -> {
             passwordVisible = !passwordVisible;
             renderPassword(currentUiState);
@@ -409,8 +441,10 @@ public class MainActivity extends Activity {
         pageConnections.setVisibility(page == PAGE_CONNECTIONS ? View.VISIBLE : View.GONE);
         pageDiagnostics.setVisibility(page == PAGE_DIAGNOSTICS ? View.VISIBLE : View.GONE);
         pageClients.setVisibility(page == PAGE_CLIENTS ? View.VISIBLE : View.GONE);
+        pageClientless.setVisibility(page == PAGE_CLIENTLESS ? View.VISIBLE : View.GONE);
         currentPage = page;
-        navOverview.setSelected(page == PAGE_OVERVIEW || page == PAGE_CLIENTS);
+        navOverview.setSelected(
+                page == PAGE_OVERVIEW || page == PAGE_CLIENTS || page == PAGE_CLIENTLESS);
         navConnections.setSelected(page == PAGE_CONNECTIONS);
         navDiagnostics.setSelected(page == PAGE_DIAGNOSTICS);
         if (page == PAGE_CLIENTS) {
@@ -419,12 +453,19 @@ public class MainActivity extends Activity {
         } else {
             uiHandler.removeCallbacks(clientDurationTicker);
         }
+        if (page == PAGE_CLIENTLESS) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            renderClientlessSetup(currentUiState);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            clientlessQrState = null;
+        }
     }
 
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        if (currentPage == PAGE_CLIENTS) {
+        if (currentPage == PAGE_CLIENTS || currentPage == PAGE_CLIENTLESS) {
             showPage(PAGE_OVERVIEW);
             return;
         }
@@ -474,7 +515,8 @@ public class MainActivity extends Activity {
         TextView network = content.findViewById(R.id.connection_qr_network);
         network.setText(connection.ssid);
         try {
-            image.setImageBitmap(createQrBitmap(connection.toUri(), 720));
+            image.setImageBitmap(createQrBitmap(
+                    connection.toUri(), 720, Collections.singletonMap(EncodeHintType.MARGIN, 1)));
         } catch (WriterException exception) {
             appendStatus("Connection QR generation failed.");
             return;
@@ -495,9 +537,62 @@ public class MainActivity extends Activity {
         dialog.show();
     }
 
-    private Bitmap createQrBitmap(String value, int size) throws WriterException {
-        Map<EncodeHintType, Object> hints = new EnumMap<>(EncodeHintType.class);
-        hints.put(EncodeHintType.MARGIN, 1);
+    private void renderClientlessSetup(ProxyUiState state) {
+        boolean ready = state.isWifiDirectActive() && state.wifiGroupOwned
+                && state.hasWifiCredentials() && !state.passphrase.isEmpty()
+                && state.hasWifiTarget();
+        View details = findViewById(R.id.clientless_details);
+        TextView status = findViewById(R.id.clientless_status);
+        Button start = findViewById(R.id.clientless_start_button);
+        details.setVisibility(ready ? View.VISIBLE : View.GONE);
+        if (!ready) {
+            clientlessQrState = null;
+            status.setVisibility(View.VISIBLE);
+            if (state.isWifiDirectActive()) {
+                status.setText(state.hasError()
+                        ? R.string.clientless_start_failed : R.string.clientless_starting);
+                start.setText(R.string.clientless_retry);
+                start.setVisibility(state.hasError() ? View.VISIBLE : View.GONE);
+            } else {
+                status.setText(state.isLocalHotspotActive()
+                        ? R.string.clientless_switch_hotspot : R.string.clientless_start_hint);
+                start.setText(R.string.clientless_start);
+                start.setVisibility(View.VISIBLE);
+            }
+            return;
+        }
+        start.setVisibility(View.GONE);
+        if (clientlessQrState != null && state.ssid.equals(clientlessQrState.ssid)
+                && state.passphrase.equals(clientlessQrState.passphrase)
+                && state.wifiTarget.equals(clientlessQrState.wifiTarget)) {
+            return;
+        }
+        clientlessQrState = state;
+        String pacUrl = state.wifiTarget + PAC_PATH;
+        Uri listener = Uri.parse(state.wifiTarget);
+        ((TextView) findViewById(R.id.clientless_ssid)).setText(state.ssid);
+        ((TextView) findViewById(R.id.clientless_pac_url)).setText(pacUrl);
+        ((TextView) findViewById(R.id.clientless_proxy_values)).setText(getString(
+                R.string.clientless_proxy_values, listener.getHost(), listener.getPort()));
+        ImageView wifiQr = findViewById(R.id.clientless_wifi_qr);
+        ImageView pacQr = findViewById(R.id.clientless_pac_qr);
+        wifiQr.setImageDrawable(null);
+        pacQr.setImageDrawable(null);
+        status.setVisibility(View.GONE);
+        try {
+            Map<EncodeHintType, Object> qrHints = Collections.singletonMap(
+                    EncodeHintType.CHARACTER_SET, "UTF-8");
+            wifiQr.setImageBitmap(createQrBitmap(
+                    ClientlessWifiQr.encode(state.ssid, state.passphrase), 720, qrHints));
+            pacQr.setImageBitmap(createQrBitmap(pacUrl, 720, qrHints));
+        } catch (WriterException exception) {
+            status.setText(R.string.clientless_qr_failed);
+            status.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private Bitmap createQrBitmap(String value, int size, Map<EncodeHintType, Object> hints)
+            throws WriterException {
         BitMatrix matrix = new QRCodeWriter().encode(
                 value,
                 BarcodeFormat.QR_CODE,
@@ -839,6 +934,9 @@ public class MainActivity extends Activity {
         renderMetrics(state);
         if (currentPage == PAGE_CLIENTS) {
             renderClientDetails();
+        }
+        if (currentPage == PAGE_CLIENTLESS) {
+            renderClientlessSetup(state);
         }
         renderDiagnostics(state);
         syncConnectionSelections(state);

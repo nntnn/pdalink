@@ -16,9 +16,9 @@ Usage:
   $0 usb status [--local-port PORT] [--remote-port PORT]
   $0 usb test [--install APK] [usb-smoke options...]
   $0 usb stop [--local-port PORT] [--remote-port PORT] [--stop-android]
-  $0 wifi {start-android|stop-android|local-hotspot|scan|connect|status|internet|tunnel|probe|env|curl-test|test|smoke|doctor} [...]
+  $0 wifi {start-android|stop-android|local-hotspot|scan|connect|disconnect|status|internet|tunnel|probe|env|curl-test|test|smoke|doctor} [...]
   $0 connection status [--json] [connection-status options...]
-  $0 connection import [--uri URI|--image FILE|--camera] [--iface IFACE]
+  $0 connection import [--image FILE|--camera] [--iface IFACE]
   $0 client {run|install|status}
   $0 product-usb {status|check|aoa-start} [...]
   $0 status [--json]
@@ -53,7 +53,7 @@ Native Linux managed flow:
 
 Wi-Fi Direct manual flow:
   $0 wifi start-android
-  $0 wifi connect --password 'android-shown-password'
+  $0 connection import
   $0 wifi status
 
 Emergency shortcuts:
@@ -81,10 +81,11 @@ Usage:
   $0 wifi stop-android
   $0 wifi local-hotspot sync [--mode auto|pinned] [--connect] [--target SSH_ALIAS] [--reset-pin] [--start-android]
   $0 wifi scan
-  $0 wifi connect [--ssid SSID] --password PASSWORD [--iface IFACE] [--ssid-pattern DIRECT-] [--host HOST] [--ports PORTS]
+  $0 wifi connect [--ssid SSID] [--ask-password|--password-stdin] [--iface IFACE] [--ssid-pattern DIRECT-] [--host HOST] [--ports PORTS]
+  $0 wifi disconnect
   $0 wifi status [--ssid-pattern DIRECT-] [--iface IFACE] [--host HOST] [--ports PORTS]
   $0 wifi tunnel {start|stop|status} [system options...]
-  $0 wifi internet start [--ssid SSID] --password PASSWORD [--iface IFACE] [--host HOST] [--ports PORTS] [--state-file PATH]
+  $0 wifi internet start [--ssid SSID] [--ask-password|--password-stdin] [--iface IFACE] [--host HOST] [--ports PORTS] [--state-file PATH]
   $0 wifi internet status [--ssid-pattern DIRECT-] [--iface IFACE] [--host HOST] [--ports PORTS] [--state-file PATH]
   $0 wifi internet test [--url URL] [--host HOST] [--ports PORTS] [--state-file PATH]
   $0 wifi internet stop [--state-file PATH] [--keep-wifi] [--force]
@@ -97,10 +98,10 @@ Usage:
 
 Manual Wi-Fi Direct flow:
   1. Start Wi-Fi Direct in the Android app or run: $0 wifi start-android
-  2. Copy the password shown in the Android app.
-  3. For a connection only, run: $0 wifi connect --password '...'
-  4. For a managed GNOME proxy, run: $0 wifi internet start --password '...'
-  5. Run: $0 wifi internet status
+  2. Run: $0 connection import
+  3. Paste the copied connection URI, or import a QR with --image FILE.
+  4. Run: $0 wifi status
+  5. Stop reconnecting with: $0 wifi disconnect
 
 Local Hotspot credential sync (ADB only):
   $0 wifi local-hotspot sync --mode auto --start-android --connect
@@ -123,7 +124,7 @@ connection_usage() {
   cat <<EOF
 Usage:
   $0 connection status [--json] [--local-port PORT] [--remote-port PORT] [--route-target IP] [--curl-url URL]
-  $0 connection import [--uri URI|--image FILE|--camera] [--iface IFACE] [--no-connect]
+  $0 connection import [--image FILE|--camera] [--iface IFACE] [--no-connect]
 
 Shows whether Ubuntu internet is currently flowing through the PdaLink USB
 tunnel and pdalink0 route.
@@ -335,9 +336,10 @@ wifi_stop_android() {
 wifi_connect() {
   local ssid=""
   local password=""
+  local password_option=""
   local iface=""
   local host="${PDALINK_HOST:-192.168.49.1}"
-  local ports="${PDALINK_PORTS:-8000,8001}"
+  local ports="${PDALINK_PORTS:-8001}"
   local verify_timeout="${PDALINK_WIFI_VERIFY_TIMEOUT:-15}"
   local ssid_pattern="${PDALINK_WIFI_SSID_PATTERN:-DIRECT-}"
   local no_verify=0
@@ -352,7 +354,12 @@ wifi_connect() {
       --password)
         password="${2:-}"
         [[ -n "$password" ]] || fail "--password requires a value"
+        password_option=--password-stdin
         shift 2
+        ;;
+      --ask-password|--password-stdin)
+        password_option="$1"
+        shift
         ;;
       --iface)
         iface="${2:-}"
@@ -396,8 +403,8 @@ wifi_connect() {
   require_python
   if [[ -n "$ssid" ]]; then
     local args=(connect --ssid "$ssid" --host "$host" --ports "$ports" --verify-timeout "$verify_timeout")
-    if [[ -n "$password" ]]; then
-      args+=(--password "$password")
+    if [[ -n "$password_option" ]]; then
+      args+=("$password_option")
     fi
     if [[ -n "$iface" ]]; then
       args+=(--iface "$iface")
@@ -405,7 +412,11 @@ wifi_connect() {
     if [[ "$no_verify" -eq 0 ]]; then
       args+=(--verify)
     fi
-    run "$PYTHON" "$ROOT/linux/pdalink_lite.py" "${args[@]}"
+    if [[ -n "$password" ]]; then
+      printf '%s\n' "$password" | run "$PYTHON" "$ROOT/linux/pdalink_lite.py" "${args[@]}"
+    else
+      run "$PYTHON" "$ROOT/linux/pdalink_lite.py" "${args[@]}"
+    fi
     return
   fi
 
@@ -413,20 +424,52 @@ wifi_connect() {
     fail "--no-verify requires --ssid; automatic selection always verifies"
   fi
   local args=(connect-auto --ssid-pattern "$ssid_pattern" --host "$host" --ports "$ports" --verify-timeout "$verify_timeout")
-  if [[ -n "$password" ]]; then
-    args+=(--password "$password")
+  if [[ -n "$password_option" ]]; then
+    args+=("$password_option")
   fi
   if [[ -n "$iface" ]]; then
     args+=(--iface "$iface")
   fi
-  run "$PYTHON" "$ROOT/linux/pdalink_lite.py" "${args[@]}"
+  if [[ -n "$password" ]]; then
+    printf '%s\n' "$password" | run "$PYTHON" "$ROOT/linux/pdalink_lite.py" "${args[@]}"
+  else
+    run "$PYTHON" "$ROOT/linux/pdalink_lite.py" "${args[@]}"
+  fi
 }
 
 wifi_python_cmd() {
   local command="$1"
   shift
   require_python
-  run "$PYTHON" "$ROOT/linux/pdalink_lite.py" "$command" "$@"
+  local secret="" arg
+  local -a args=()
+  while [[ $# -gt 0 ]]; do
+    arg="$1"
+    shift
+    case "$arg" in
+      --password|--uri)
+        [[ $# -gt 0 ]] || fail "$arg requires a value"
+        secret="$1"
+        shift
+        ;;
+      --password=*|--uri=*)
+        secret="${arg#*=}"
+        arg="${arg%%=*}"
+        ;;
+      *)
+        args+=("$arg")
+        continue
+        ;;
+    esac
+    if [[ "$arg" == --password ]]; then
+      args+=(--password-stdin)
+    fi
+  done
+  if [[ -n "$secret" ]]; then
+    printf '%s\n' "$secret" | run "$PYTHON" "$ROOT/linux/pdalink_lite.py" "$command" "${args[@]}"
+  else
+    run "$PYTHON" "$ROOT/linux/pdalink_lite.py" "$command" "${args[@]}"
+  fi
 }
 
 wifi_smoke() {
@@ -927,7 +970,7 @@ main() {
           ;;
         import)
           shift
-          system_cmd connection-import "$@"
+          wifi_python_cmd connection-import "$@"
           ;;
         -h|--help|"")
           connection_usage
@@ -1059,6 +1102,10 @@ main() {
           shift
           wifi_connect "$@"
           ;;
+        disconnect)
+          shift
+          wifi_python_cmd wifi-disconnect "$@"
+          ;;
         status)
           shift
           wifi_python_cmd wifi-status "$@"
@@ -1069,8 +1116,8 @@ main() {
           [[ $# -eq 0 ]] || shift
           case "$action" in
             start|stop|status)
-              run bash "$ROOT/tools/pdalink_system_service.sh" "$action" \
-                --proxy-url http://192.168.49.1:8001 "$@"
+              require_python
+              run "$PYTHON" "$ROOT/tools/pdalink_watch.py" wifi-tunnel "$action" "$@"
               ;;
             *) fail "unknown wifi tunnel action: $action" ;;
           esac
