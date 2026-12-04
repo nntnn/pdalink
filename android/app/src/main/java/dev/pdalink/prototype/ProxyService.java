@@ -2184,13 +2184,21 @@ public class ProxyService extends Service {
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
         String title = "PdaLink Prototype";
-        Notification notification = builder
-                .setContentTitle(title)
+        builder.setContentTitle(title)
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.stat_sys_upload)
                 .setContentIntent(pendingIntent)
-                .setOngoing(true)
-                .build();
+                .setOngoing(true);
+        if (wifiDirectEnabled) {
+            Intent clientlessIntent = new Intent(this, MainActivity.class)
+                    .setAction(MainActivity.ACTION_SHOW_CLIENTLESS)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            PendingIntent clientlessAction = PendingIntent.getActivity(
+                    this, 1, clientlessIntent, PendingIntent.FLAG_IMMUTABLE);
+            builder.addAction(new Notification.Action.Builder(
+                    0, getString(R.string.clientless_title), clientlessAction).build());
+        }
+        Notification notification = builder.build();
 
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(

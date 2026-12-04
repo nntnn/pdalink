@@ -135,6 +135,20 @@
                         android:textSize="14sp" />
                 </LinearLayout>
 
+                <Button
+                    android:id="@+id/open_clientless_button"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_12"
+                    android:background="@drawable/bg_button_primary"
+                    android:minHeight="@dimen/touch_target"
+                    android:paddingStart="@dimen/space_12"
+                    android:paddingEnd="@dimen/space_12"
+                    android:text="@string/clientless_title"
+                    android:textAllCaps="false"
+                    android:textColor="@color/on_primary"
+                    android:textStyle="bold" />
+
                 <LinearLayout
                     android:id="@+id/error_banner"
                     android:layout_width="match_parent"
@@ -832,6 +846,7 @@
         </ScrollView>
 
         <include layout="@layout/page_active_clients" />
+        <include layout="@layout/page_clientless" />
 
         <LinearLayout
             android:id="@+id/page_diagnostics"
