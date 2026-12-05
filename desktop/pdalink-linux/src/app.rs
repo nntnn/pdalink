@@ -194,6 +194,7 @@ async fn dispatch(command: Command, paths: Paths, cancel: &CancellationToken) ->
                         cancel,
                         background: false,
                         recycle_native_link: true,
+                        discovered: None,
                     },
                 )
                 .await?;
@@ -292,6 +293,7 @@ async fn import_connection(
                 cancel,
                 background: false,
                 recycle_native_link: true,
+                discovered: None,
             },
         )
         .await?;

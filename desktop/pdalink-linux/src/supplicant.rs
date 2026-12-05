@@ -4,6 +4,7 @@ use zbus::{Connection, Proxy, zvariant::OwnedObjectPath};
 const NAME: &str = "fi.w1.wpa_supplicant1";
 const PATH: &str = "/fi/w1/wpa_supplicant1";
 const P2P_DEVICE: &str = "fi.w1.wpa_supplicant1.Interface.P2PDevice";
+const INTERFACE: &str = "fi.w1.wpa_supplicant1.Interface";
 
 #[derive(Serialize)]
 pub struct P2pStatus {
@@ -39,6 +40,52 @@ use crate::{
     app::{Result, problem},
     privileged,
 };
+
+pub struct DiscoverySignals {
+    peers: SignalStream<'static>,
+    bsses: SignalStream<'static>,
+    peer_path: String,
+}
+
+impl DiscoverySignals {
+    pub async fn subscribe(bus: &Connection, iface: &str, go_address: &str) -> zbus::Result<Self> {
+        let manager = Proxy::new(bus, NAME, PATH, NAME).await?;
+        let path: OwnedObjectPath = manager.call("GetInterface", &(iface,)).await?;
+        let peer_path = format!("{path}/Peers/{}", go_address.replace(':', ""));
+        let device = Proxy::new(bus, NAME, path.as_str(), P2P_DEVICE).await?;
+        let interface = Proxy::new(bus, NAME, path.as_str(), INTERFACE).await?;
+        Ok(Self {
+            peers: device.receive_signal("DeviceFound").await?,
+            bsses: interface.receive_signal("BSSAdded").await?,
+            peer_path,
+        })
+    }
+
+    pub async fn matching_event(&mut self, ssid: &str) {
+        loop {
+            tokio::select! {
+                Some(peer) = self.peers.next() => {
+                    if peer.body().deserialize::<OwnedObjectPath>()
+                        .is_ok_and(|path| path.as_str() == self.peer_path)
+                    {
+                        return;
+                    }
+                }
+                Some(bss) = self.bsses.next() => {
+                    if let Ok((_, mut properties)) = bss.body()
+                        .deserialize::<(OwnedObjectPath, HashMap<String, OwnedValue>)>()
+                        && properties.remove("SSID")
+                            .and_then(|value| Vec::<u8>::try_from(value).ok())
+                            .is_some_and(|name| name == ssid.as_bytes())
+                    {
+                        return;
+                    }
+                }
+                else => pending().await,
+            }
+        }
+    }
+}
 
 pub struct FormationFailures {
     added: SignalStream<'static>,

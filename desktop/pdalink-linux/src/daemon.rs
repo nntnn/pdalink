@@ -106,6 +106,7 @@ impl Supervisor {
                             cancel: &cancel,
                             background: false,
                             recycle_native_link: true,
+                            discovered: None,
                         },
                     )
                     .await
