@@ -6,6 +6,8 @@ license-file.workspace = true
 publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+event-listener = "5"
+blocking = "1.6"
 arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rqrr = { version = "0.10", default-features = false }
@@ -16,8 +18,8 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 tokio.workspace = true
-tokio-util = { workspace = true, features = ["compat"] }
-wintun-bindings = { version = "0.7", features = ["async"] }
+tokio-util.workspace = true
+wintun-bindings = "0.7"
 tray-icon = { version = "0.26", default-features = false }
 windows = { version = "0.62", features = [
     "Win32_NetworkManagement_IpHelper",

@@ -6,10 +6,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use event_listener::{Event, EventListener, Listener};
 use pdalink_core::{ConnectionProfile, Security};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
@@ -24,7 +26,8 @@ use windows::Win32::NetworkManagement::{
 };
 use windows::Win32::Networking::WinSock::{
     ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, IpPrefixOriginDhcp,
-    IpPrefixOriginRouterAdvertisement, MIB_IPPROTO_LOCAL, NlroRouterAdvertisement,
+    IpPrefixOriginRouterAdvertisement, MIB_IPPROTO_LOCAL, NL_ROUTER_DISCOVERY_BEHAVIOR,
+    NlroRouterAdvertisement, RouterDiscoveryDisabled,
 };
 use windows::Win32::System::Com::CoCreateGuid;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -38,6 +41,7 @@ pub struct WlanSession {
     profile_name: Vec<u16>,
     ssid: Vec<u8>,
     notification: Box<WlanNotification>,
+    changes: NetworkChanges,
     journal: PathBuf,
     address: Ipv4Addr,
     profile_installed: bool,
@@ -45,10 +49,15 @@ pub struct WlanSession {
 }
 
 impl WlanSession {
-    pub fn start(profile: &ConnectionProfile, journal: &Path) -> io::Result<Self> {
+    pub fn start(
+        profile: &ConnectionProfile,
+        journal: &Path,
+        ipv4_tunnel: bool,
+    ) -> io::Result<Self> {
         let client = WlanHandle::open()?;
         let interface = client.select_interface()?;
         let index = interface_index(&interface)?;
+        let changes = NetworkChanges::new(index, true)?;
         let mut ssid_hex = String::with_capacity(profile.ssid.len() * 2);
         for byte in profile.ssid.bytes() {
             write!(ssid_hex, "{byte:02x}").expect("writing to String cannot fail");
@@ -67,9 +76,10 @@ impl WlanSession {
             network: WlanNetworkSnapshot {
                 prior_network: Some(prior_network),
                 leases: Vec::new(),
-                routes: DefaultRoutes::capture(&interface)?,
+                routes: DefaultRoutes::capture(&interface, ipv4_tunnel)?,
             },
         };
+        let journal_started = Instant::now();
         let mut record = tempfile::NamedTempFile::new_in(
             journal
                 .parent()
@@ -78,6 +88,7 @@ impl WlanSession {
         serde_json::to_writer(&mut record, &snapshot)?;
         record.as_file().sync_all()?;
         record.persist_noclobber(journal)?;
+        crate::tunnel::timing("WLAN initial journal", journal_started.elapsed());
         let session = Self {
             client,
             interface,
@@ -88,7 +99,10 @@ impl WlanSession {
                 connected: AtomicBool::new(false),
                 pending: AtomicBool::new(false),
                 reason: AtomicU32::new(0),
+                event: Arc::clone(&changes.context.event),
+                terminal_failure: AtomicBool::new(false),
             }),
+            changes,
             profile_name,
             ssid: profile.ssid.as_bytes().to_vec(),
             journal: journal.to_owned(),
@@ -98,6 +112,7 @@ impl WlanSession {
         };
         let mut reason = 0;
         // WlanSetProfile copies and protects the per-user profile key before returning.
+        let profile_started = Instant::now();
         let code = unsafe {
             WlanSetProfile(
                 session.client.0,
@@ -111,6 +126,7 @@ impl WlanSession {
             )
         };
         drop(xml);
+        crate::tunnel::timing("WLAN set profile", profile_started.elapsed());
         if code != 0 {
             return Err(io::Error::other(format!(
                 "WlanSetProfile failed ({code}, reason {reason})"
@@ -129,15 +145,24 @@ impl WlanSession {
                 None,
             )
         })?;
+        let suppression_started = Instant::now();
         session.network.routes.set(&interface, true)?;
         verify_default_routes(&interface)?;
+        crate::tunnel::timing(
+            "WLAN default route suppression",
+            suppression_started.elapsed(),
+        );
         let params = WLAN_CONNECTION_PARAMETERS {
             wlanConnectionMode: wlan_connection_mode_profile,
             strProfile: PCWSTR(session.profile_name.as_ptr()),
             dot11BssType: dot11_BSS_type_infrastructure,
             ..Default::default()
         };
+        session.notification.pending.store(true, Ordering::Release);
         let status = unsafe { WlanConnect(session.client.0, &session.interface, &params, None) };
+        if status != 0 {
+            session.notification.pending.store(false, Ordering::Release);
+        }
         if status == ERROR_INVALID_PARAMETER.0 {
             let mut process_session = 0;
             if unsafe { ProcessIdToSessionId(std::process::id(), &mut process_session) }.is_ok()
@@ -156,6 +181,18 @@ impl WlanSession {
         }
         wlan_result("WlanConnect", status)?;
         Ok(session)
+    }
+
+    pub fn listen(&self) -> EventListener {
+        self.changes.listen()
+    }
+
+    pub fn terminal_failure(&self) -> Option<u32> {
+        if self.notification.terminal_failure.load(Ordering::Acquire) {
+            self.failure_reason()
+        } else {
+            None
+        }
     }
 
     pub fn failure_reason(&self) -> Option<u32> {
@@ -206,6 +243,8 @@ impl WlanSession {
 
     pub fn stop(&mut self) -> io::Result<()> {
         if self.profile_installed {
+            // A failed explicit stop leaves its journal for recovery; do not retry in Drop.
+            self.profile_installed = false;
             cleanup(
                 &self.client,
                 &self.interface,
@@ -216,10 +255,10 @@ impl WlanSession {
                 WlanObservation {
                     connected: self.notification.connected.load(Ordering::Acquire),
                     pending: self.notification.pending.load(Ordering::Acquire),
+                    changes: Some(&self.changes),
                 },
             )?;
             fs::remove_file(&self.journal)?;
-            self.profile_installed = false;
         }
         Ok(())
     }
@@ -308,9 +347,10 @@ pub fn recover(path: &Path) -> io::Result<()> {
 }
 
 #[derive(Default)]
-struct WlanObservation {
+struct WlanObservation<'a> {
     connected: bool,
     pending: bool,
+    changes: Option<&'a NetworkChanges>,
 }
 
 fn cleanup(
@@ -320,15 +360,14 @@ fn cleanup(
     address: Ipv4Addr,
     before: &WlanNetworkSnapshot,
     journal: &Path,
-    observed: WlanObservation,
+    observed: WlanObservation<'_>,
 ) -> io::Result<()> {
+    let cleanup_started = Instant::now();
+    let deadline = cleanup_started + Duration::from_secs(2);
     let prior_network = before.prior_network;
     let profile_present = profile_exists(client, interface, profile)?;
     let index = interface_index(interface)?;
     let state = interface_state(client, interface)?;
-    let network = NetworkState::capture(index, address)?;
-    let owns_dhcp = network.go_dhcp
-        && prior_network.is_some_and(|prior| !prior.go_dhcp && !prior.ipv4_same_subnet);
     let current = if profile_present {
         current_connection(client, interface, profile, ssid)?
     } else {
@@ -340,15 +379,21 @@ fn cleanup(
         state == wlan_interface_state_connected
             && (observed.connected || has_direct_route(index, address).unwrap_or(false))
     });
-    let pending = profile_present
-        && observed.pending
-        && [
-            wlan_interface_state_associating,
-            wlan_interface_state_authenticating,
-            wlan_interface_state_discovering,
-        ]
-        .contains(&state);
+    let connecting = [
+        wlan_interface_state_associating,
+        wlan_interface_state_authenticating,
+        wlan_interface_state_discovering,
+    ]
+    .contains(&state);
     let disconnected = state == wlan_interface_state_disconnected;
+    let pending = profile_present && observed.pending && (connecting || disconnected);
+    let unresolved = connecting || (state == wlan_interface_state_connected && current.is_none());
+    if profile_present && unresolved && !pending && !own_connection {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Waiting to identify the pending Wi-Fi connection",
+        ));
+    }
     let current_leases = prior_network.map_or_else(
         || Ok(Vec::new()),
         |prior| owned_addressing(index, address, prior),
@@ -358,7 +403,6 @@ fn cleanup(
         .any(|lease| lease.ip.is_ipv4() && before.leases.contains(lease));
     let owned_connection =
         current == Some(true) || own_connection && (observed.connected || recorded);
-    let owns_connected_dhcp = owns_dhcp && owned_connection;
 
     let mut leases: Vec<_> = before
         .leases
@@ -378,12 +422,17 @@ fn cleanup(
             save_leases(journal, &leases)?;
         }
     }
-    if owns_connected_dhcp {
-        // Preserve the WLAN disconnect if the DHCP service becomes unavailable.
+    if owned_connection
+        && prior_network.is_some_and(|prior| !prior.go_dhcp && !prior.ipv4_same_subnet)
+        && leases.iter().any(|lease| lease.ip.is_ipv4())
+    {
+        // A rapid disconnect can leave or reapply the previous DHCP gateway
+        // before IP Helper sees the retained lease. Release only our owned
+        // IPv4 lease while this exact Direct association is still active.
         let started = Instant::now();
-        let release = release_ipv4(index);
+        let released = release_ipv4(index);
         crate::tunnel::timing(
-            if release.is_ok() {
+            if released.is_ok() {
                 "WLAN DHCP lease release"
             } else {
                 "WLAN DHCP lease release failed"
@@ -399,8 +448,8 @@ fn cleanup(
 
     let mut check_addresses = disconnected;
     if own_connection || pending || state == wlan_interface_state_disconnecting {
-        let deadline = Instant::now() + Duration::from_secs(6);
         loop {
+            let listener = observed.changes.map(NetworkChanges::listen);
             let state = interface_state(client, interface)?;
             if state == wlan_interface_state_disconnected {
                 check_addresses = true;
@@ -418,10 +467,15 @@ fn cleanup(
                     "Waiting for the Direct Wi-Fi connection to disconnect",
                 ));
             }
-            thread::sleep(Duration::from_millis(100));
+            if let Some(listener) = listener {
+                listener.wait_deadline(deadline);
+            } else {
+                thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 
+    crate::tunnel::timing("WLAN disconnected", cleanup_started.elapsed());
     // Restore the original policy once it cannot re-enable a route from an
     // active Direct connection, even if stale addresses take longer to disappear.
     let address_result = if check_addresses && prior_network.is_some() {
@@ -449,11 +503,12 @@ fn cleanup(
             index,
             address,
             NetworkState {
-                go_dhcp: owns_connected_dhcp || prior_network.is_some_and(|prior| !prior.go_dhcp),
+                go_dhcp: prior_network.is_some_and(|prior| !prior.go_dhcp),
                 ipv6: prior_network.is_some_and(|prior| !prior.ipv6),
                 ipv4_same_subnet: false,
                 go_gateway: prior_network.is_some_and(|prior| !prior.go_gateway),
             },
+            deadline,
         );
         match wait_result {
             Ok(()) => remove_result,
@@ -463,9 +518,18 @@ fn cleanup(
         Ok(())
     };
     let route_result = before.routes.set(interface, false);
+    route_result.and(address_result)?;
+    // Re-read after restoring policy. A disconnected DHCP service may have
+    // reinstalled address rows while the previous route check was in flight.
+    if check_addresses
+        && profile_present
+        && !leases.is_empty()
+        && let Some(prior) = prior_network
+    {
+        remove_residual_direct_network(client, interface, index, address, prior, &leases)?;
+    }
     // Keep the temporary profile as ownership evidence if native address
     // cleanup needs another attempt. Its mode is manual, so it cannot rejoin.
-    route_result.and(address_result)?;
     if profile_present {
         let code =
             unsafe { WlanDeleteProfile(client.0, interface, PCWSTR(profile.as_ptr()), None) };
@@ -485,8 +549,8 @@ fn wait_for_dynamic_addresses(
     index: u32,
     address: Ipv4Addr,
     owned_families: NetworkState,
+    deadline: Instant,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         if interface_state(client, interface)? != wlan_interface_state_disconnected {
             return Ok(());
@@ -894,6 +958,8 @@ struct WlanNotification {
     connected: AtomicBool,
     pending: AtomicBool,
     reason: AtomicU32,
+    event: Arc<Event>,
+    terminal_failure: AtomicBool,
 }
 
 unsafe extern "system" fn wlan_notification(data: *mut L2_NOTIFICATION_DATA, context: *mut c_void) {
@@ -921,6 +987,7 @@ unsafe extern "system" fn wlan_notification(data: *mut L2_NOTIFICATION_DATA, con
     }
     let code = WLAN_NOTIFICATION_ACM(data.NotificationCode as i32);
     if code == wlan_notification_acm_connection_start {
+        context.terminal_failure.store(false, Ordering::Release);
         context
             .reason
             .store(WLAN_REASON_CODE_SUCCESS, Ordering::Release);
@@ -929,6 +996,9 @@ unsafe extern "system" fn wlan_notification(data: *mut L2_NOTIFICATION_DATA, con
         context.pending.store(false, Ordering::Release);
         let reason = unsafe { (*detail).wlanReasonCode };
         context.reason.store(reason, Ordering::Release);
+        context
+            .terminal_failure
+            .store(reason != WLAN_REASON_CODE_SUCCESS, Ordering::Release);
         context
             .connected
             .store(reason == WLAN_REASON_CODE_SUCCESS, Ordering::Release);
@@ -940,6 +1010,127 @@ unsafe extern "system" fn wlan_notification(data: *mut L2_NOTIFICATION_DATA, con
             .store(unsafe { (*detail).wlanReasonCode }, Ordering::Release);
         context.pending.store(false, Ordering::Release);
         context.connected.store(false, Ordering::Release);
+    } else {
+        return;
+    }
+    context.event.notify(usize::MAX);
+}
+
+struct NetworkChangeContext {
+    index: u32,
+    event: Arc<Event>,
+}
+
+pub struct NetworkChanges {
+    context: Box<NetworkChangeContext>,
+    handles: Vec<HANDLE>,
+}
+
+impl NetworkChanges {
+    pub fn new(index: u32, wlan: bool) -> io::Result<Self> {
+        let mut changes = Self {
+            context: Box::new(NetworkChangeContext {
+                index,
+                event: Arc::new(Event::new()),
+            }),
+            handles: Vec::new(),
+        };
+        let context = (&*changes.context as *const NetworkChangeContext).cast();
+        let mut handle = HANDLE::default();
+        if wlan {
+            // Subscribe before checking the current WLAN address or route.
+            wlan_result("NotifyUnicastIpAddressChange", unsafe {
+                NotifyUnicastIpAddressChange(
+                    AF_UNSPEC,
+                    Some(address_changed),
+                    Some(context),
+                    false,
+                    &mut handle,
+                )
+                .0
+            })?;
+            changes.handles.push(handle);
+            wlan_result("NotifyRouteChange2", unsafe {
+                NotifyRouteChange2(AF_INET, Some(route_changed), context, false, &mut handle).0
+            })?;
+        } else {
+            wlan_result("NotifyIpInterfaceChange", unsafe {
+                NotifyIpInterfaceChange(
+                    AF_INET,
+                    Some(interface_changed),
+                    Some(context),
+                    false,
+                    &mut handle,
+                )
+                .0
+            })?;
+        }
+        changes.handles.push(handle);
+        Ok(changes)
+    }
+
+    pub fn listen(&self) -> EventListener {
+        self.context.event.listen()
+    }
+}
+
+impl Drop for NetworkChanges {
+    fn drop(&mut self) {
+        let mut failed = false;
+        for handle in self.handles.drain(..) {
+            // Cancel outside the callback thread before freeing its context.
+            failed |= unsafe { CancelMibChangeNotify2(handle) }.0 != 0;
+        }
+        if failed {
+            // A failed cancellation may still leave a callback with this pointer.
+            let context = std::mem::replace(
+                &mut self.context,
+                Box::new(NetworkChangeContext {
+                    index: 0,
+                    event: Arc::new(Event::new()),
+                }),
+            );
+            let _ = Box::leak(context);
+        }
+    }
+}
+
+fn notify_change(context: *const c_void, index: u32) {
+    // The native subscription keeps the boxed context alive during notification.
+    if let Some(context) = unsafe { context.cast::<NetworkChangeContext>().as_ref() }
+        && index == context.index
+    {
+        context.event.notify(usize::MAX);
+    }
+}
+
+unsafe extern "system" fn address_changed(
+    context: *const c_void,
+    row: *const MIB_UNICASTIPADDRESS_ROW,
+    _: MIB_NOTIFICATION_TYPE,
+) {
+    if let Some(row) = unsafe { row.as_ref() } {
+        notify_change(context, row.InterfaceIndex);
+    }
+}
+
+unsafe extern "system" fn route_changed(
+    context: *const c_void,
+    row: *const MIB_IPFORWARD_ROW2,
+    _: MIB_NOTIFICATION_TYPE,
+) {
+    if let Some(row) = unsafe { row.as_ref() } {
+        notify_change(context, row.InterfaceIndex);
+    }
+}
+
+unsafe extern "system" fn interface_changed(
+    context: *const c_void,
+    row: *const MIB_IPINTERFACE_ROW,
+    _: MIB_NOTIFICATION_TYPE,
+) {
+    if let Some(row) = unsafe { row.as_ref() } {
+        notify_change(context, row.InterfaceIndex);
     }
 }
 
@@ -1035,10 +1226,12 @@ struct DefaultRoutes {
     // Only families whose original DisableDefaultRoutes was false are owned.
     ipv4: bool,
     ipv6: bool,
+    #[serde(default)]
+    router_discovery: Option<i32>,
 }
 
 impl DefaultRoutes {
-    fn capture(interface: &GUID) -> io::Result<Self> {
+    fn capture(interface: &GUID, ipv4_tunnel: bool) -> io::Result<Self> {
         let luid = interface_luid(interface)?;
         let ipv4 = ip_interface(luid, AF_INET)?
             .ok_or_else(|| io::Error::other("IPv4 is not bound to the Wi-Fi adapter"))?;
@@ -1046,17 +1239,34 @@ impl DefaultRoutes {
         Ok(Self {
             ipv4: !ipv4.DisableDefaultRoutes,
             ipv6: ipv6.is_some_and(|row| !row.DisableDefaultRoutes),
+            // Wintun carries IPv4 only. Avoid inheriting a late SLAAC route
+            // or IPv6 resolver from the temporary Direct Wi-Fi connection.
+            router_discovery: ipv6
+                .filter(|row| ipv4_tunnel && row.RouterDiscoveryBehavior != RouterDiscoveryDisabled)
+                .map(|row| row.RouterDiscoveryBehavior.0),
         })
     }
 
     fn set(self, interface: &GUID, disable: bool) -> io::Result<()> {
-        if !self.ipv4 && !self.ipv6 {
+        let discovery = self.router_discovery.map(|original| {
+            if disable {
+                RouterDiscoveryDisabled
+            } else {
+                NL_ROUTER_DISCOVERY_BEHAVIOR(original)
+            }
+        });
+        if !self.ipv4 && !self.ipv6 && discovery.is_none() {
             return Ok(());
         }
         let luid = interface_luid(interface)?;
         let mut failure = None;
-        for (family, owned) in [(AF_INET, self.ipv4), (AF_INET6, self.ipv6)] {
-            if owned && let Err(error) = set_default_route(luid, family, disable) {
+        for (family, routes, discovery) in
+            [(AF_INET, self.ipv4, None), (AF_INET6, self.ipv6, discovery)]
+        {
+            if (routes || discovery.is_some())
+                && let Err(error) =
+                    set_interface_policy(luid, family, routes.then_some(disable), discovery)
+            {
                 failure.get_or_insert(error);
             }
         }
@@ -1092,17 +1302,31 @@ fn ip_interface(
     }
 }
 
-fn set_default_route(luid: NET_LUID_LH, family: ADDRESS_FAMILY, disable: bool) -> io::Result<()> {
+fn set_interface_policy(
+    luid: NET_LUID_LH,
+    family: ADDRESS_FAMILY,
+    disable: Option<bool>,
+    discovery: Option<NL_ROUTER_DISCOVERY_BEHAVIOR>,
+) -> io::Result<()> {
     let mut row = ip_interface(luid, family)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::WouldBlock,
             "Wi-Fi route settings are unavailable",
         )
     })?;
-    if row.DisableDefaultRoutes == disable {
+    let matches = |row: MIB_IPINTERFACE_ROW| {
+        disable.is_none_or(|value| row.DisableDefaultRoutes == value)
+            && discovery.is_none_or(|value| row.RouterDiscoveryBehavior == value)
+    };
+    if matches(row) {
         return Ok(());
     }
-    row.DisableDefaultRoutes = disable;
+    if let Some(disable) = disable {
+        row.DisableDefaultRoutes = disable;
+    }
+    if let Some(discovery) = discovery {
+        row.RouterDiscoveryBehavior = discovery;
+    }
     // GetIpInterfaceEntry can report the IPv4 prefix length. SetIpInterfaceEntry
     // requires zero in this field for IPv4, because it is applicable only to IPv6.
     if family == AF_INET {
@@ -1122,7 +1346,7 @@ fn set_default_route(luid: NET_LUID_LH, family: ADDRESS_FAMILY, disable: bool) -
         },
         status.0,
     )?;
-    if ip_interface(luid, family)?.is_some_and(|updated| updated.DisableDefaultRoutes == disable) {
+    if ip_interface(luid, family)?.is_some_and(matches) {
         Ok(())
     } else {
         Err(io::Error::other(

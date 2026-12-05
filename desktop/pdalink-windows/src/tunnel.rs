@@ -8,10 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use event_listener::Listener;
 use pdalink_tun::RouteDnsGuard;
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
-use tokio_util::compat::FuturesAsyncReadCompatExt;
+
 use tokio_util::sync::CancellationToken;
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, FreeLibrary, HMODULE, WIN32_ERROR,
@@ -34,7 +35,7 @@ use windows::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-use wintun_bindings::{Adapter, AsyncSession, Session};
+use wintun_bindings::{Adapter, Session};
 
 const MTU: u16 = 1500;
 const RING_CAPACITY: u32 = 4 * 1024 * 1024;
@@ -212,7 +213,7 @@ impl Tunnel {
         adapters: &AdapterCache,
         ready: impl FnOnce(),
     ) -> io::Result<()> {
-        let device = AsyncSession::from(Arc::clone(&self.session)).compat();
+        let device = crate::ring::Ring::new(Arc::clone(&self.session));
         let mut ready = Some(ready);
         let engine = pdalink_tun::run(device, MTU, proxy, DNS, self.network, cancel);
         tokio::pin!(engine);
@@ -231,15 +232,15 @@ impl Tunnel {
         let result = tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                let stopped = self.session.shutdown().map_err(io::Error::other);
-                engine.await.map_err(io::Error::other).and(stopped)
+                let stopped = timed("Wintun ring wake", || self.session.shutdown()).map_err(io::Error::other);
+                timed_async("engine and Wintun route/DNS stop", engine).await.map_err(io::Error::other).and(stopped)
             }
             result = &mut engine => {
                 result.map_err(io::Error::other)
                     .and(self.session.shutdown().map_err(io::Error::other))
             }
         };
-        drop(self.session);
+        timed("session release", || drop(self.session));
         result?;
         // Cache only successfully cleaned adapters. A failed or interrupted
         // setup drops the creator handle and lets Windows remove the adapter.
@@ -275,7 +276,7 @@ fn create_adapter() -> io::Result<Arc<Adapter>> {
         Value: unsafe { adapter.get_luid().Value },
     };
     timed("IP Helper IPv4 interface settings", || {
-        configure_interface(luid)
+        configure_interface(luid, adapter.get_adapter_index().map_err(io::Error::other)?)
     })?;
     Ok(adapter)
 }
@@ -327,22 +328,25 @@ impl AdapterDns {
     }
 }
 
-fn configure_interface(luid: NET_LUID_LH) -> io::Result<()> {
+fn configure_interface(luid: NET_LUID_LH, index: u32) -> io::Result<()> {
     let mut row = MIB_IPINTERFACE_ROW {
         Family: AF_INET,
         InterfaceLuid: luid,
         ..Default::default()
     };
-    // Wait for the IPv4 row only, using short checks and a bounded deadline.
-    let started = Instant::now();
-    loop {
-        let status = unsafe { GetIpInterfaceEntry(&mut row) };
-        if status != ERROR_NOT_FOUND || started.elapsed() >= Duration::from_secs(5) {
-            check(status)?;
-            break;
+    let mut status = unsafe { GetIpInterfaceEntry(&mut row) };
+    if status == ERROR_NOT_FOUND {
+        let changes = crate::wlan::NetworkChanges::new(index, false)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let listener = changes.listen();
+            status = unsafe { GetIpInterfaceEntry(&mut row) };
+            if status != ERROR_NOT_FOUND || listener.wait_deadline(deadline).is_none() {
+                break;
+            }
         }
-        thread::sleep(Duration::from_millis(50));
     }
+    check(status)?;
     row.SitePrefixLength = 0;
     row.DadTransmits = 0;
     row.UseAutomaticMetric = false;
@@ -381,7 +385,7 @@ pub fn timing(stage: &str, elapsed: Duration) {
     }
 }
 
-fn timed<T>(stage: &str, operation: impl FnOnce() -> T) -> T {
+pub fn timed<T>(stage: &str, operation: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     let result = operation();
     timing(stage, start.elapsed());

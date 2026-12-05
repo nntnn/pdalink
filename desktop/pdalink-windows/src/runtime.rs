@@ -128,11 +128,13 @@ pub fn receive(paths: &AppPaths, instance: &str) -> Option<Action> {
 pub struct Watchdog {
     child: Child,
     _link: ChildStdin,
+    instance: String,
 }
 
 impl Watchdog {
     pub fn start(instance: &str) -> io::Result<Self> {
         const DETACHED_PROCESS: u32 = 0x0000_0008;
+        let spawn = Instant::now();
         let mut child = Command::new(env::current_exe()?)
             .args(["--watchdog", instance])
             .creation_flags(DETACHED_PROCESS)
@@ -140,6 +142,8 @@ impl Watchdog {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
+        crate::tunnel::timing("watchdog process spawn", spawn.elapsed());
+        let ack = Instant::now();
         let link = child
             .stdin
             .take()
@@ -150,15 +154,20 @@ impl Watchdog {
             .take()
             .ok_or_else(|| io::Error::other("Recovery acknowledgement is unavailable"))?
             .read_exact(&mut reply)?;
+        crate::tunnel::timing("watchdog acknowledgement", ack.elapsed());
         if reply[0] != 1 {
             return Err(io::Error::other("Recovery process did not start"));
         }
-        Ok(Self { child, _link: link })
+        Ok(Self {
+            child,
+            _link: link,
+            instance: instance.to_owned(),
+        })
     }
 
     pub fn check(&mut self) -> io::Result<()> {
         if self.child.try_wait()?.is_some() {
-            return Err(io::Error::other("Recovery process stopped"));
+            *self = Self::start(&self.instance)?;
         }
         Ok(())
     }

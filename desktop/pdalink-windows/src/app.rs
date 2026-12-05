@@ -27,13 +27,18 @@ use windows::core::{GUID, PCWSTR};
 use crate::profile;
 use crate::proxy::{self, ProxyLease};
 use crate::runtime::{self, Action, AppPaths, Status, Watchdog};
-use crate::tunnel::{AdapterCache, Tunnel, timing};
+use crate::tunnel::{AdapterCache, Tunnel, timed, timing};
 use crate::wlan::WlanSession;
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
+const STOP_LIMIT: Duration = Duration::from_secs(5);
 
 pub fn run(args: &[OsString]) -> AppResult<()> {
+    let started = Instant::now();
     let paths = AppPaths::discover()?;
+    if args.first().is_some_and(|arg| arg == "run") {
+        timing("process entry and app paths", started.elapsed());
+    }
     match args {
         [] => run_tray(paths),
         [command, instance] if command == "--watchdog" => {
@@ -98,12 +103,18 @@ fn run_headless(paths: AppPaths, mut options: &[OsString]) -> AppResult<()> {
             return Err(io::Error::other("Unknown run option").into());
         }
     }
-    let _lock = paths.lock()?;
-    let mut controller = Controller::new(paths, auto, tun)?;
+    let _lock = timed("controller lock", || paths.lock())?;
+    let controller = Controller::new(paths, auto, tun)?;
     if controller.profile.is_none() {
         return Err(io::Error::other("Import a connection before starting PdaLink").into());
     }
-    let mut watch = Watchdog::start(&controller.instance)?;
+    let mut watch = timed("watchdog handshake", || {
+        Watchdog::start(&controller.instance)
+    })?;
+    // Controller destruction can still close the native adapter. The
+    // watchdog must keep its pipe until the controller releases ownership.
+    let mut controller = controller;
+    controller.watched = true;
     controller.request_connect();
     let deadline = duration.map(|duration| Instant::now() + duration);
     loop {
@@ -122,8 +133,14 @@ fn run_headless(paths: AppPaths, mut options: &[OsString]) -> AppResult<()> {
 
 fn run_tray(paths: AppPaths) -> AppResult<()> {
     let _lock = paths.lock()?;
-    let mut controller = Controller::new(paths, None, false)?;
-    let mut watch = Watchdog::start(&controller.instance)?;
+    let controller = Controller::new(paths, None, false)?;
+    let mut watch = timed("watchdog handshake", || {
+        Watchdog::start(&controller.instance)
+    })?;
+    // Controller destruction can still close the native adapter. The
+    // watchdog must keep its pipe until the controller releases ownership.
+    let mut controller = controller;
+    controller.watched = true;
     let tray = Tray::new()?;
     let mut shown = String::new();
     let mut was_live = false;
@@ -331,14 +348,18 @@ struct Controller {
     published: Vec<u8>,
     live: bool,
     stop_error: Option<String>,
+    stop_deadline: Option<Instant>,
+    watched: bool,
 }
 
 impl Controller {
     fn new(paths: AppPaths, auto: Option<bool>, tun: bool) -> io::Result<Self> {
-        proxy::recover(&paths.journal)?;
-        let recovery = crate::wlan::recover(&paths.wlan_journal);
+        let recovery = timed("controller startup recovery", || {
+            proxy::recover(&paths.journal)?;
+            Ok::<_, io::Error>(crate::wlan::recover(&paths.wlan_journal))
+        })?;
         let auto_connect = auto.unwrap_or(paths.auto.try_exists()?);
-        let profile = profile::load(&paths.profile)?.map(Arc::new);
+        let profile = timed("load registration", || profile::load(&paths.profile))?.map(Arc::new);
         let instance = format!(
             "{:032x}",
             unsafe { CoCreateGuid() }
@@ -363,11 +384,13 @@ impl Controller {
             published: Vec::new(),
             live: false,
             stop_error: None,
+            stop_deadline: None,
+            watched: false,
         };
         if auto_connect && controller.profile.is_some() {
             controller.request_connect();
         }
-        controller.publish_status()?;
+        timed("initial status", || controller.publish_status())?;
         Ok(controller)
     }
 
@@ -443,6 +466,7 @@ impl Controller {
         self.failures = 0;
         self.next_attempt = Some(Instant::now());
         self.stop_error = None;
+        self.stop_deadline = None;
     }
 
     fn stop(&mut self) {
@@ -450,10 +474,14 @@ impl Controller {
         self.next_attempt = None;
         if let Some(job) = &self.job {
             self.status = "Disconnecting".to_owned();
-            job.cancel.cancel();
+            if self.stop_deadline.is_none() {
+                timing("stop accepted", Duration::ZERO);
+                self.stop_deadline = Some(Instant::now() + STOP_LIMIT);
+                job.cancel.cancel();
+            }
         } else {
-            let result = self.paths.recover();
-            self.finish_stop(result.err().map(|error| error.to_string()));
+            self.stop_deadline = Some(Instant::now() + STOP_LIMIT);
+            self.finish_stop(None);
         }
     }
 
@@ -498,6 +526,20 @@ impl Controller {
                 }
             }
         }
+        if self
+            .stop_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+            && self
+                .job
+                .as_ref()
+                .is_some_and(|job| !job.thread.is_finished())
+        {
+            // A stuck native call cannot be interrupted safely in this process.
+            // Exit without dropping the controller so the watchdog can acquire
+            // the released lock and restore the recorded ownership journal.
+            timing("stop handed to watchdog", STOP_LIMIT);
+            std::process::exit(1);
+        }
         if let Some(job) = &self.job {
             for update in job.status.try_iter() {
                 if !job.cancel.is_cancelled() {
@@ -520,6 +562,15 @@ impl Controller {
                     self.adapters.clear()?;
                 }
             }
+        }
+        if self.job.is_none()
+            && !self.desired
+            && self.stop_deadline.is_some()
+            && (self.paths.wlan_journal.try_exists()? || self.paths.journal.try_exists()?)
+        {
+            // During retry backoff an earlier attempt may still have left
+            // journals. Release the lock so the watchdog can retry.
+            return Err(io::Error::other("Recovery pending in the PdaLink watchdog"));
         }
         if self.job.is_none()
             && self.desired
@@ -576,9 +627,35 @@ impl Drop for Controller {
     fn drop(&mut self) {
         if let Some(job) = self.job.take() {
             job.cancel.cancel();
-            let _ = job.thread.join();
+            if job.thread.is_finished() {
+                let _ = job.thread.join();
+            } else if self.watched {
+                std::process::exit(1);
+            }
         }
-        let _ = self.paths.recover();
+        // Keep final removal of the process-local adapter within the stop
+        // deadline as well. The creator handle can block in Windows PnP.
+        if self.watched {
+            let adapters = Arc::clone(&self.adapters);
+            let (done, completion) = mpsc::channel();
+            let started = Instant::now();
+            let deadline = self.stop_deadline.unwrap_or(started + STOP_LIMIT);
+            let worker = thread::Builder::new()
+                .name("pdalink-wintun-close".into())
+                .spawn(move || {
+                    let _ = done.send(adapters.clear());
+                });
+            if worker.is_err()
+                || !matches!(
+                    completion.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                    Ok(Ok(()))
+                )
+            {
+                timing("adapter close handed to watchdog", started.elapsed());
+                std::process::exit(1);
+            }
+            timing("owned adapter closed", started.elapsed());
+        }
     }
 }
 
@@ -616,18 +693,27 @@ impl Job {
         let thread = thread::Builder::new()
             .name("pdalink-connection".to_owned())
             .spawn(move || {
+                timing("connection worker started", Duration::ZERO);
                 if legacy.try_exists().map_err(SessionError::permanent)? {
                     return Err(SessionError::permanent(
                         "Stop the legacy PdaLink Windows proxy first",
                     ));
                 }
-                proxy::recover(&journal).map_err(SessionError::permanent)?;
-                crate::wlan::recover(&wlan_journal).map_err(|error| {
+                timed("worker proxy recovery", || proxy::recover(&journal))
+                    .map_err(SessionError::permanent)?;
+                timed("worker WLAN recovery", || {
+                    crate::wlan::recover(&wlan_journal)
+                })
+                .map_err(|error| {
                     SessionError::retryable(format!("WLAN recovery pending ({error})"))
                 })?;
                 if child.is_cancelled() {
                     return Ok(());
                 }
+                if tun {
+                    adapters.prepare().map_err(SessionError::permanent)?;
+                }
+                let runtime_started = Instant::now();
                 let mut runtime = if tun {
                     // The tunnel's TCP streams use block_in_place when calling or
                     // dropping a stream. They require a multi-threaded runtime.
@@ -641,12 +727,10 @@ impl Job {
                     .enable_all()
                     .build()
                     .map_err(SessionError::permanent)?;
-                if tun {
-                    adapters.prepare().map_err(SessionError::permanent)?;
-                }
+                timing("connection runtime ready", runtime_started.elapsed());
                 let wlan_started = Instant::now();
-                let mut wlan =
-                    WlanSession::start(&profile, &wlan_journal).map_err(SessionError::retryable)?;
+                let mut wlan = WlanSession::start(&profile, &wlan_journal, tun)
+                    .map_err(SessionError::retryable)?;
                 if tun {
                     timing("WLAN request", wlan_started.elapsed());
                 }
@@ -658,7 +742,11 @@ impl Job {
                     &child,
                     publisher,
                 ));
-                match wlan.stop() {
+                let cleaned = timed("WLAN stop", || wlan.stop());
+                timed("connection runtime shutdown", || {
+                    runtime.shutdown_timeout(Duration::from_millis(350))
+                });
+                match cleaned {
                     Ok(()) => session,
                     Err(error) => match session {
                         Err(session) if !session.retry => Err(SessionError::permanent(format!(
@@ -711,7 +799,9 @@ async fn run_session(
     let address = *profile.proxy.address().ip();
     let start = Instant::now();
     let mut associated = false;
+    let deadline = tokio::time::Instant::from_std(start + Duration::from_secs(25));
     loop {
+        let change = wlan.listen();
         if wlan.associated().map_err(SessionError::retryable)? {
             if !associated {
                 associated = true;
@@ -720,6 +810,12 @@ async fn run_session(
             if wlan.has_direct_route(address).unwrap_or(false) {
                 break;
             }
+        }
+        if !associated && let Some(reason) = wlan.terminal_failure() {
+            timing("WLAN terminal failure", start.elapsed());
+            return Err(SessionError::retryable(format!(
+                "Wi-Fi association failed (WLAN reason {reason})"
+            )));
         }
         if start.elapsed() >= Duration::from_secs(25) {
             let detail = if associated {
@@ -731,14 +827,21 @@ async fn run_session(
             };
             return Err(SessionError::retryable(detail));
         }
-        if !pause(Duration::from_millis(350), cancel).await {
-            return Ok(());
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            () = change => (),
+            () = tokio::time::sleep_until(deadline) => (),
         }
     }
 
     if adapters.is_some() {
         timing("WLAN association and direct route", start.elapsed());
     }
+    timed("WLAN Direct lease validation and journal", || {
+        wlan.remember_addressing()
+    })
+    .map_err(SessionError::retryable)?;
     update(&publisher, "Wi-Fi ready · checking PAC and HTTPS", false);
     let verify_started = Instant::now();
     let verified = verify(profile, cancel).await;
@@ -758,9 +861,9 @@ async fn run_session(
             false,
         );
     }
-    assert_direct_route(wlan, address)?;
-    wlan.remember_addressing()
-        .map_err(SessionError::retryable)?;
+    timed("WLAN Direct route after proxy probe", || {
+        assert_direct_route(wlan, address)
+    })?;
     if cancel.is_cancelled() {
         return Ok(());
     }

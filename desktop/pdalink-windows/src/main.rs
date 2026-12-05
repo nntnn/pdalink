@@ -7,6 +7,8 @@ mod profile;
 #[cfg(windows)]
 mod proxy;
 #[cfg(windows)]
+mod ring;
+#[cfg(windows)]
 mod runtime;
 #[cfg(windows)]
 mod tunnel;
