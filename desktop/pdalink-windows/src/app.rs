@@ -118,8 +118,12 @@ fn run_headless(paths: AppPaths, mut options: &[OsString]) -> AppResult<()> {
     controller.request_connect();
     let deadline = duration.map(|duration| Instant::now() + duration);
     loop {
-        watch.check()?;
-        controller.tick()?;
+        if let Err(error) = watch.check().and_then(|()| controller.tick()) {
+            // Report the triggering failure before active-job ownership is
+            // handed to the watchdog during controller destruction.
+            eprintln!("PdaLink controller stopped: {error}");
+            return Err(error.into());
+        }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) && controller.desired {
             controller.stop();
         }
@@ -169,8 +173,12 @@ fn run_tray(paths: AppPaths) -> AppResult<()> {
         if quitting && !was_quitting {
             controller.stop();
         }
-        watch.check()?;
-        controller.tick()?;
+        if let Err(error) = watch.check().and_then(|()| controller.tick()) {
+            // Report the triggering failure before active-job ownership is
+            // handed to the watchdog during controller destruction.
+            eprintln!("PdaLink controller stopped: {error}");
+            return Err(error.into());
+        }
         if quitting && controller.job.is_none() {
             return controller.stop_result();
         }
@@ -510,8 +518,15 @@ impl Controller {
             tun: self.tun,
         })?;
         if status != self.published {
-            runtime::replace(&self.paths.status, &status)?;
-            self.published = status;
+            match runtime::replace(&self.paths.status, &status) {
+                Ok(()) => self.published = status,
+                Err(error) if self.watched && matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
+                    // Status readers can temporarily block an atomic Windows
+                    // rename. Retry the optional snapshot on the next tick.
+                    timing("status snapshot temporarily locked", Duration::ZERO);
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
