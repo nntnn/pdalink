@@ -74,6 +74,8 @@ public class ProxyService extends Service {
     private volatile HttpProxyServer usbProxyServer;
     private volatile HttpProxyServer wifiProxyServer;
     private NetworkSelector networkSelector;
+    private WireGuardServer wireGuard;
+    private final Runnable wireGuardObserver = this::updateNotification;
     private WifiP2pManager wifiP2pManager;
     private WifiP2pManager.Channel wifiP2pChannel;
     private int wifiP2pChannelGeneration;
@@ -141,6 +143,8 @@ public class ProxyService extends Service {
         createNotificationChannel();
         startForegroundCompat("PdaLink starting");
         mainHandler = new Handler(getMainLooper());
+        wireGuard = WireGuardServer.get(this);
+        wireGuard.addObserver(wireGuardObserver);
         requestedWifiBand = WifiDirectBand.load(this);
         Mode savedMode = loadSavedMode();
         if (savedMode == Mode.WIFI_DIRECT || savedMode == Mode.LOCAL_HOTSPOT) {
@@ -343,6 +347,7 @@ public class ProxyService extends Service {
         wifiGroupOwned = false;
         closeLocalHotspotReservation();
         clearWifiReceiver();
+        wireGuard.removeObserver(wireGuardObserver);
         closeWifiProxyServer();
         closeUsbProxyServer();
         unregisterReceiver(productUsbDetachReceiver);
@@ -399,7 +404,8 @@ public class ProxyService extends Service {
             return;
         }
         if (wifiProxyServer != null) {
-            closeWifiProxyServer();
+            wifiProxyServer.close();
+            wifiProxyServer = null;
         }
         HttpProxyServer server = new HttpProxyServer(
                 this,
@@ -434,8 +440,10 @@ public class ProxyService extends Service {
         }
         String address = wifiDirectInterfaceAddress();
         if (address.isEmpty()) {
-            if (wifiProxyServer != null) {
+            if (!wifiProxyHost.isEmpty() || wifiProxyServer != null) {
                 closeWifiProxyServer();
+                wifiProxyHost = "";
+                wifiClientPrefix = "";
                 status("Wi-Fi Direct group address removed; waiting for assignment");
             }
             scheduleWifiDirectBindRetry();
@@ -446,6 +454,7 @@ public class ProxyService extends Service {
             wifiProxyHost = address;
             wifiClientPrefix = LocalHotspotAddressSelector.clientPrefix(address);
         }
+        wireGuard.setEndpoint(address);
         ensureWifiProxyServer();
         if (wifiProxyPort() > 0) {
             wifiDirectBindDelayMs = WIFI_DIRECT_BIND_INITIAL_RETRY_MS;
@@ -498,6 +507,7 @@ public class ProxyService extends Service {
     }
 
     private void closeWifiProxyServer() {
+        wireGuard.setEndpoint("");
         if (wifiDirectBindRetry != null) {
             mainHandler.removeCallbacks(wifiDirectBindRetry);
             wifiDirectBindRetry = null;
@@ -1898,7 +1908,13 @@ public class ProxyService extends Service {
     }
 
     private String buildNotificationText() {
-        return modeLabel() + ": " + proxySummary() + " egress " + egressSummary();
+        String text = modeLabel() + ": " + proxySummary() + " egress " + egressSummary();
+        WireGuardServer.Snapshot vpn = wireGuard.snapshot();
+        if (wifiDirectEnabled && vpn.status == WireGuardServer.Status.READY) {
+            text += " · " + getString(R.string.wireguard_notification,
+                    vpn.peers.size(), android.text.format.Formatter.formatShortFileSize(this, vpn.traffic));
+        }
+        return text;
     }
 
     private String egressSummary() {
@@ -2266,6 +2282,7 @@ public class ProxyService extends Service {
                 .setContentIntent(pendingIntent)
                 .setOngoing(true);
         if (wifiDirectEnabled) {
+            builder.setStyle(new Notification.BigTextStyle().bigText(text));
             Intent clientlessIntent = new Intent(this, MainActivity.class)
                     .setAction(MainActivity.ACTION_SHOW_CLIENTLESS)
                     .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);

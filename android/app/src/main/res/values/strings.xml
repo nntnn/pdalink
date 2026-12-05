@@ -62,7 +62,7 @@
     <string name="clientless_join_title">1. Wi-Fi 연결</string>
     <string name="clientless_join_instruction">연결할 기기로 QR을 스캔하세요. ‘인터넷 연결 없이 사용’ 또는 ‘연결 유지’가 표시되면 선택하세요.</string>
     <string name="clientless_wifi_qr_description">Wi-Fi 연결 QR 코드</string>
-    <string name="clientless_proxy_title">2. 프록시 설정</string>
+    <string name="clientless_proxy_title">PAC 프록시 (추가 앱 없이)</string>
     <string name="clientless_pac_label">PAC URL</string>
     <string name="clientless_copy_pac">PAC URL 복사</string>
     <string name="clientless_pac_qr_description">PAC URL QR 코드</string>
@@ -73,6 +73,27 @@
     <string name="clientless_android_steps">Android · 설정 → Wi-Fi → 연결된 네트워크 수정 → 고급 옵션 → 프록시 → 자동 구성 → PAC URL 입력 → 저장. 자동 구성이 없으면 수동을 선택하세요.</string>
     <string name="clientless_windows_steps">Windows · 설정 → 네트워크 및 인터넷 → 프록시 → 설치 스크립트 사용 → 스크립트 주소 입력 → 저장</string>
     <string name="clientless_linux_steps">Linux · 데스크톱 설정 → 네트워크 → 네트워크 프록시 → 자동 → 구성 URL 입력. 자동 설정이 없으면 수동 HTTP·HTTPS 프록시를 지정하세요.</string>
+    <string name="wireguard_title">WireGuard (모든 앱)</string>
+    <string name="wireguard_instructions">연결할 기기에 App Store 또는 Google Play의 공식 WireGuard 앱을 설치하세요. 위 Wi-Fi QR로 가입한 뒤, 기존 HTTP 프록시를 끄세요. 아래에서 기기를 추가하고 WireGuard 앱의 + → QR 코드로 터널 만들기에서 해당 QR을 스캔한 뒤 터널을 켜세요.</string>
+    <string name="wireguard_add">기기 추가</string>
+    <string name="wireguard_device_name">기기 이름</string>
+    <string name="wireguard_ready">기기 %1$d/%2$d</string>
+    <string name="wireguard_stopped">Wi-Fi Direct를 시작하면 터널을 연결할 수 있습니다.</string>
+    <string name="wireguard_starting">WireGuard를 준비하고 있습니다.</string>
+    <string name="wireguard_unavailable">WireGuard를 시작할 수 없습니다. Wi-Fi Direct를 다시 시작해 주세요.</string>
+    <string name="wireguard_unsupported">WireGuard 공유에는 Android 10 이상이 필요합니다.</string>
+    <string name="wireguard_peer_title">%1$s · %2$s</string>
+    <string name="wireguard_peer_details">%1$s\n추가 %2$s\n최근 핸드셰이크 %3$s\n수신 %4$s · 송신 %5$s</string>
+    <string name="wireguard_no_handshake">아직 없음</string>
+    <string name="wireguard_qr">연결 QR 표시</string>
+    <string name="wireguard_qr_description">WireGuard 연결 QR 코드</string>
+    <string name="wireguard_save">설정 파일 저장</string>
+    <string name="wireguard_saved">WireGuard 설정을 저장했습니다.</string>
+    <string name="wireguard_secret">이 설정에는 기기의 개인 키가 들어 있습니다. 연결할 기기에만 전달하세요.</string>
+    <string name="wireguard_revoke">등록 취소</string>
+    <string name="wireguard_revoke_confirm">%1$s의 현재 터널과 이후 접속 권한을 모두 종료합니다.</string>
+    <string name="wireguard_operation_failed">WireGuard 작업을 완료하지 못했습니다.</string>
+    <string name="wireguard_notification">WireGuard 기기 %1$d대 · %2$s</string>
 
     <string name="metric_connections">View clients ›</string>
     <string name="metric_traffic">Traffic</string>

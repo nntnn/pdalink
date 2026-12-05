@@ -22,11 +22,15 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.InputFilter;
+import android.text.InputType;
 import android.text.method.ScrollingMovementMethod;
+import android.text.format.DateFormat;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RadioGroup;
@@ -55,6 +59,8 @@ public class MainActivity extends Activity {
     private static final String STATE_CLIENTLESS_PAGE = "clientless_page";
     private static final String PAC_PATH = "/proxy.pac";
     private static final int PERMISSION_REQUEST = 100;
+    private static final int SAVE_WIREGUARD_CONFIG = 101;
+    private static final String STATE_WIREGUARD_EXPORT = "wireguard_export";
     private static final int MAX_LOG_CHARS = 16 * 1024;
     private static final String ACTION_PRODUCT_USB_PERMISSION = "dev.pdalink.prototype.PRODUCT_USB_PERMISSION";
     private static final int PAGE_OVERVIEW = 0;
@@ -131,6 +137,13 @@ public class MainActivity extends Activity {
     private String pendingTrustFingerprint = "";
     private ProxyUiState currentUiState = new ProxyUiState.Builder().build();
     private ProxyUiState clientlessQrState;
+    private WireGuardServer wireGuard;
+    private final Runnable wireGuardObserver = this::renderWireGuard;
+    private final List<String> wireGuardPeerIds = new ArrayList<>();
+    private AlertDialog wireGuardQrDialog;
+    private String displayedQrPeer;
+    private String wireGuardExportPeer;
+    private boolean activityStarted;
     private boolean passwordVisible;
     private boolean syncingSelections;
     private boolean usbSelectionDirty;
@@ -168,7 +181,12 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
         selectedWifiBand = WifiDirectBand.load(this);
+        wireGuard = WireGuardServer.get(this);
+        if (savedInstanceState != null) {
+            wireGuardExportPeer = savedInstanceState.getString(STATE_WIREGUARD_EXPORT);
+        }
         buildUi();
+        findViewById(R.id.wireguard_add).setOnClickListener(ignored -> addWireGuardPeer());
         appendStatus("Ready. USB can run with one Wi-Fi transport.");
         if (savedInstanceState != null
                 && savedInstanceState.getBoolean(STATE_CLIENTLESS_PAGE)) {
@@ -190,6 +208,7 @@ public class MainActivity extends Activity {
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putBoolean(STATE_CLIENTLESS_PAGE, currentPage == PAGE_CLIENTLESS);
+        outState.putString(STATE_WIREGUARD_EXPORT, wireGuardExportPeer);
     }
 
     private void handleClientlessIntent(Intent intent) {
@@ -215,12 +234,18 @@ public class MainActivity extends Activity {
         } else {
             registerReceiver(productUsbPermissionReceiver, usbFilter);
         }
+        activityStarted = true;
+        wireGuard.addObserver(wireGuardObserver);
+        renderWireGuard();
         sendServiceAction(ProxyActions.ACTION_REFRESH);
         startClientDurationTicker();
     }
 
     @Override
     protected void onStop() {
+        activityStarted = false;
+        wireGuard.removeObserver(wireGuardObserver);
+        dismissWireGuardQr();
         passwordVisible = false;
         renderPassword(currentUiState);
         uiHandler.removeCallbacks(clientDurationTicker);
@@ -455,8 +480,11 @@ public class MainActivity extends Activity {
         }
         if (page == PAGE_CLIENTLESS) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            wireGuard.loadSavedPeers();
             renderClientlessSetup(currentUiState);
+            renderWireGuard();
         } else {
+            dismissWireGuardQr();
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
             clientlessQrState = null;
         }
@@ -539,12 +567,13 @@ public class MainActivity extends Activity {
 
     private void renderClientlessSetup(ProxyUiState state) {
         boolean ready = state.isWifiDirectActive() && state.wifiGroupOwned
-                && state.hasWifiCredentials() && !state.passphrase.isEmpty()
-                && state.hasWifiTarget();
-        View details = findViewById(R.id.clientless_details);
+                && state.hasWifiCredentials() && !state.passphrase.isEmpty();
+        boolean pacReady = ready && state.hasWifiTarget();
+        findViewById(R.id.clientless_wifi_card).setVisibility(ready ? View.VISIBLE : View.GONE);
+        findViewById(R.id.clientless_pac_card).setVisibility(pacReady ? View.VISIBLE : View.GONE);
+        findViewById(R.id.clientless_pac_steps).setVisibility(pacReady ? View.VISIBLE : View.GONE);
         TextView status = findViewById(R.id.clientless_status);
         Button start = findViewById(R.id.clientless_start_button);
-        details.setVisibility(ready ? View.VISIBLE : View.GONE);
         if (!ready) {
             clientlessQrState = null;
             status.setVisibility(View.VISIBLE);
@@ -568,12 +597,7 @@ public class MainActivity extends Activity {
             return;
         }
         clientlessQrState = state;
-        String pacUrl = state.wifiTarget + PAC_PATH;
-        Uri listener = Uri.parse(state.wifiTarget);
         ((TextView) findViewById(R.id.clientless_ssid)).setText(state.ssid);
-        ((TextView) findViewById(R.id.clientless_pac_url)).setText(pacUrl);
-        ((TextView) findViewById(R.id.clientless_proxy_values)).setText(getString(
-                R.string.clientless_proxy_values, listener.getHost(), listener.getPort()));
         ImageView wifiQr = findViewById(R.id.clientless_wifi_qr);
         ImageView pacQr = findViewById(R.id.clientless_pac_qr);
         wifiQr.setImageDrawable(null);
@@ -584,10 +608,235 @@ public class MainActivity extends Activity {
                     EncodeHintType.CHARACTER_SET, "UTF-8");
             wifiQr.setImageBitmap(createQrBitmap(
                     ClientlessWifiQr.encode(state.ssid, state.passphrase), 720, qrHints));
-            pacQr.setImageBitmap(createQrBitmap(pacUrl, 720, qrHints));
+            if (pacReady) {
+                String pacUrl = state.wifiTarget + PAC_PATH;
+                Uri listener = Uri.parse(state.wifiTarget);
+                ((TextView) findViewById(R.id.clientless_pac_url)).setText(pacUrl);
+                ((TextView) findViewById(R.id.clientless_proxy_values)).setText(getString(
+                        R.string.clientless_proxy_values, listener.getHost(), listener.getPort()));
+                pacQr.setImageBitmap(createQrBitmap(pacUrl, 720, qrHints));
+            }
         } catch (WriterException exception) {
             status.setText(R.string.clientless_qr_failed);
             status.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void renderWireGuard() {
+        if (currentPage != PAGE_CLIENTLESS) {
+            return;
+        }
+        WireGuardServer.Snapshot state = wireGuard.snapshot();
+        boolean ready = state.status == WireGuardServer.Status.READY;
+        TextView status = findViewById(R.id.wireguard_status);
+        switch (state.status) {
+            case READY:
+                status.setText(getString(R.string.wireguard_ready,
+                        state.peers.size(), WireGuardStore.MAX_PEERS));
+                break;
+            case STARTING:
+                status.setText(R.string.wireguard_starting);
+                break;
+            case FAILED:
+                status.setText(R.string.wireguard_unavailable);
+                break;
+            case UNSUPPORTED:
+                status.setText(R.string.wireguard_unsupported);
+                break;
+            default:
+                status.setText(R.string.wireguard_stopped);
+        }
+        findViewById(R.id.wireguard_add).setEnabled(
+                ready && state.peers.size() < WireGuardStore.MAX_PEERS);
+        List<String> ids = new ArrayList<>();
+        for (WireGuardServer.PeerInfo peer : state.peers) {
+            ids.add(peer.id);
+        }
+        if (displayedQrPeer != null && (!ready || !ids.contains(displayedQrPeer))) {
+            dismissWireGuardQr();
+        }
+        if (wireGuardPeerIds.equals(ids)) {
+            return;
+        }
+        wireGuardPeerIds.clear();
+        wireGuardPeerIds.addAll(ids);
+        LinearLayout list = findViewById(R.id.wireguard_peers);
+        list.removeAllViews();
+        for (WireGuardServer.PeerInfo peer : state.peers) {
+            Button button = new Button(this);
+            button.setAllCaps(false);
+            button.setText(getString(R.string.wireguard_peer_title, peer.name, peer.address));
+            button.setOnClickListener(ignored -> showWireGuardPeer(peer.id));
+            list.addView(button, LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
+    private void addWireGuardPeer() {
+        EditText name = new EditText(this);
+        name.setSingleLine();
+        name.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        name.setFilters(new InputFilter[]{new InputFilter.LengthFilter(48)});
+        name.setHint(R.string.wireguard_device_name);
+        name.setSaveEnabled(false);
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.wireguard_add)
+                .setView(name)
+                .setPositiveButton(R.string.wireguard_add, (dialog, which) -> {
+                    String value = name.getText().toString().trim();
+                    if (value.isEmpty()) {
+                        showWireGuardMessage(R.string.wireguard_operation_failed);
+                    } else {
+                        wireGuard.addPeer(value, success -> {
+                            if (!success) {
+                                showWireGuardMessage(R.string.wireguard_operation_failed);
+                            }
+                        });
+                    }
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void showWireGuardPeer(String id) {
+        WireGuardServer.Snapshot state = wireGuard.snapshot();
+        for (WireGuardServer.PeerInfo peer : state.peers) {
+            if (!id.equals(peer.id)) {
+                continue;
+            }
+            AlertDialog.Builder details = new AlertDialog.Builder(this)
+                    .setTitle(peer.name)
+                    .setMessage(getString(R.string.wireguard_peer_details, peer.address,
+                            wireGuardDate(peer.created), wireGuardDate(peer.handshake),
+                            formatBytes(peer.received), formatBytes(peer.sent)))
+                    .setNegativeButton(R.string.wireguard_revoke,
+                            (dialog, which) -> confirmWireGuardRevoke(peer));
+            if (state.status == WireGuardServer.Status.READY) {
+                details.setPositiveButton(R.string.wireguard_qr,
+                                (dialog, which) -> showWireGuardQr(peer))
+                        .setNeutralButton(R.string.wireguard_save,
+                                (dialog, which) -> confirmWireGuardExport(peer));
+            }
+            details.show();
+            return;
+        }
+    }
+
+    private String wireGuardDate(long millis) {
+        if (millis == 0) {
+            return getString(R.string.wireguard_no_handshake);
+        }
+        Date date = new Date(millis);
+        return DateFormat.getDateFormat(this).format(date) + " "
+                + DateFormat.getTimeFormat(this).format(date);
+    }
+
+    private void confirmWireGuardRevoke(WireGuardServer.PeerInfo peer) {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.wireguard_revoke)
+                .setMessage(getString(R.string.wireguard_revoke_confirm, peer.name))
+                .setPositiveButton(R.string.wireguard_revoke, (dialog, which) ->
+                        wireGuard.revokePeer(peer.id, success -> {
+                            if (!success) {
+                                showWireGuardMessage(R.string.wireguard_operation_failed);
+                            }
+                        }))
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void showWireGuardQr(WireGuardServer.PeerInfo peer) {
+        wireGuard.withConfig(peer.id, config -> {
+            WireGuardServer.Snapshot state = wireGuard.snapshot();
+            boolean enrolled = false;
+            for (WireGuardServer.PeerInfo item : state.peers) {
+                if (peer.id.equals(item.id)) {
+                    enrolled = true;
+                    break;
+                }
+            }
+            if (!activityStarted || currentPage != PAGE_CLIENTLESS
+                    || state.status != WireGuardServer.Status.READY || !enrolled) {
+                return;
+            }
+            if (config == null) {
+                showWireGuardMessage(R.string.wireguard_operation_failed);
+                return;
+            }
+            View content = getLayoutInflater().inflate(R.layout.dialog_connection_qr, null);
+            ImageView image = content.findViewById(R.id.connection_qr_image);
+            image.setContentDescription(getString(R.string.wireguard_qr_description));
+            ((TextView) content.findViewById(R.id.connection_qr_network))
+                    .setText(R.string.wireguard_secret);
+            try {
+                image.setImageBitmap(createQrBitmap(config, 720, Collections.emptyMap()));
+            } catch (WriterException error) {
+                showWireGuardMessage(R.string.clientless_qr_failed);
+                return;
+            }
+            dismissWireGuardQr();
+            AlertDialog dialog = new AlertDialog.Builder(this)
+                    .setTitle(peer.name)
+                    .setView(content)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .create();
+            dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            dialog.setOnDismissListener(ignored -> {
+                image.setImageDrawable(null);
+                if (wireGuardQrDialog == dialog) {
+                    wireGuardQrDialog = null;
+                    displayedQrPeer = null;
+                }
+            });
+            wireGuardQrDialog = dialog;
+            displayedQrPeer = peer.id;
+            dialog.show();
+        });
+    }
+
+    private void dismissWireGuardQr() {
+        if (wireGuardQrDialog != null) {
+            wireGuardQrDialog.dismiss();
+            wireGuardQrDialog = null;
+            displayedQrPeer = null;
+        }
+    }
+
+    private void confirmWireGuardExport(WireGuardServer.PeerInfo peer) {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.wireguard_save)
+                .setMessage(R.string.wireguard_secret)
+                .setPositiveButton(R.string.wireguard_save, (dialog, which) -> {
+                    Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                            .addCategory(Intent.CATEGORY_OPENABLE)
+                            .setType("application/octet-stream")
+                            .putExtra(Intent.EXTRA_TITLE,
+                                    "pdalink-" + peer.address.substring(peer.address.lastIndexOf('.') + 1, peer.address.indexOf('/'))
+                                            + ".conf")
+                            .putExtra(Intent.EXTRA_LOCAL_ONLY, true);
+                    wireGuardExportPeer = peer.id;
+                    startActivityForResult(intent, SAVE_WIREGUARD_CONFIG);
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == SAVE_WIREGUARD_CONFIG) {
+            String peer = wireGuardExportPeer;
+            wireGuardExportPeer = null;
+            if (result == RESULT_OK && data != null && data.getData() != null && peer != null) {
+                wireGuard.saveConfig(peer, data.getData(), success -> showWireGuardMessage(
+                        success ? R.string.wireguard_saved : R.string.wireguard_operation_failed));
+            }
+        }
+    }
+
+    private void showWireGuardMessage(int message) {
+        if (activityStarted) {
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
         }
     }
 
