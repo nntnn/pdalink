@@ -308,51 +308,130 @@ fn single_peer(mut beacons: impl Iterator<Item = Beacon>) -> Result<Option<Peer>
     Ok(Some(beacon.peer))
 }
 
+pub struct BeaconObservation {
+    previous: Vec<Beacon>,
+    started: tokio::time::Instant,
+    max_age: Option<u32>,
+}
+
+impl BeaconObservation {
+    pub async fn start(
+        iface: &str,
+        ssid: &str,
+        address: Option<&str>,
+        max_age: Option<u32>,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        let previous = beacons(iface, ssid, address, cancel).await?;
+        Ok(Self {
+            previous,
+            started: tokio::time::Instant::now(),
+            max_age,
+        })
+    }
+
+    pub async fn fresh_peer(
+        &self,
+        iface: &str,
+        ssid: &str,
+        address: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Peer>> {
+        let matches = beacons(iface, ssid, address, cancel).await?;
+        single_peer(matches.into_iter().filter(|beacon| {
+            self.max_age.is_none_or(|max_age| beacon.age <= max_age)
+                && beacon.seen_during(self.started.elapsed(), &self.previous)
+        }))
+    }
+}
+
+const SOCIAL_SCAN: Duration = Duration::from_secs(3);
+const PROGRESSIVE_SCAN: Duration = Duration::from_secs(10);
+
+async fn scan_for(
+    iface: &str,
+    ssid: &str,
+    address: Option<&str>,
+    search: &str,
+    duration: Duration,
+    cancel: &CancellationToken,
+) -> Result<Option<Peer>> {
+    let observation = BeaconObservation::start(iface, ssid, address, None, cancel).await?;
+    let seconds = duration.as_secs().to_string();
+    let mut scan = vec!["p2p_find", &seconds, search];
+    let device;
+    if let Some(address) = address {
+        device = format!("dev_id={address}");
+        scan.push(&device);
+    }
+    // A cancelled command may already have reached the supplicant. Always stop
+    // discovery before letting the caller release the Wi-Fi operation lock.
+    let discovery = async {
+        control(iface, &scan, cancel).await?;
+        tokio::time::timeout(duration, async {
+            loop {
+                if let Some(peer) = observation.fresh_peer(iface, ssid, address, cancel).await? {
+                    return Ok(Some(peer));
+                }
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(problem("Wi-Fi join cancelled")),
+                    () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or(Ok(None))
+    }
+    .await;
+    let _ = control(iface, &["p2p_stop_find"], &CancellationToken::new()).await;
+    if discovery.as_ref().is_ok_and(Option::is_none) {
+        // Some drivers publish their last BSS updates as discovery ends.
+        return observation.fresh_peer(iface, ssid, address, cancel).await;
+    }
+    discovery
+}
+
+pub async fn scan_social(
+    iface: &str,
+    ssid: &str,
+    address: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<Peer>> {
+    scan_for(
+        iface,
+        ssid,
+        Some(address),
+        "type=social",
+        SOCIAL_SCAN,
+        cancel,
+    )
+    .await
+}
+
 pub async fn discover(
     iface: &str,
     ssid: &str,
     address: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<Peer> {
-    let previous = beacons(iface, ssid, address, cancel).await?;
-    // A peer's operating frequency can stick across GO channel changes even
-    // when discovery updates that peer's age. Pin the current beacon frequency.
-    let mut scan = vec!["p2p_find", "10", "type=progressive"];
-    let device;
-    if let Some(address) = address {
-        device = format!("dev_id={address}");
-        scan.push(&device);
+    // Start on the social channels for registered groups. A full scan on
+    // concurrent radios can take several seconds before the first result.
+    if let Some(address) = address
+        && let Ok(Some(peer)) = scan_social(iface, ssid, address, cancel).await
+    {
+        return Ok(peer);
     }
-    let started = tokio::time::Instant::now();
-    control(iface, &scan, cancel).await?;
-    let discover_beacon = async || {
-        let matches = beacons(iface, ssid, address, cancel).await?;
-        single_peer(
-            matches
-                .into_iter()
-                .filter(|beacon| beacon.seen_during(started.elapsed(), &previous)),
-        )
-    };
-    let discovery = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Some(peer) = discover_beacon().await? {
-                return Ok(peer);
-            }
-            tokio::select! {
-                () = cancel.cancelled() => return Err(problem("Wi-Fi join cancelled")),
-                () = tokio::time::sleep(Duration::from_millis(500)) => {}
-            }
-        }
-    })
-    .await;
-    let _ = control(iface, &["p2p_stop_find"], &CancellationToken::new()).await;
-    if let Ok(result) = discovery {
-        return result;
-    }
-    // Some drivers publish their last BSS updates as discovery ends.
-    discover_beacon()
-        .await?
-        .ok_or_else(|| problem("Wi-Fi Direct discovery did not find the registered group"))
+    // Keep progressive search for first registration and non-social channels.
+    scan_for(
+        iface,
+        ssid,
+        address,
+        "type=progressive",
+        PROGRESSIVE_SCAN,
+        cancel,
+    )
+    .await?
+    .ok_or_else(|| problem("Wi-Fi Direct discovery did not find the registered group"))
 }
 
 #[cfg(test)]
