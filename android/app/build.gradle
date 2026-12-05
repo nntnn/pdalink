@@ -2,9 +2,14 @@ plugins {
     id "com.android.application"
 }
 
+def wireGuardLibraries = layout.buildDirectory.dir("generated/wireguardJni")
+def wireGuardCrate = rootProject.file("wireguard")
+def wireGuardBuildScript = rootProject.file("../tools/build_android_wireguard.sh")
+
 android {
     namespace "dev.pdalink.prototype"
     compileSdk 35
+    ndkVersion "28.2.13676358"
 
     defaultConfig {
         applicationId "dev.pdalink.prototype"
@@ -21,8 +26,23 @@ android {
 
     sourceSets {
         main.java.srcDir "../shared/src/main/java"
+        main.jniLibs.srcDir wireGuardLibraries
     }
 }
+
+def buildWireGuard = tasks.register("buildWireGuard", Exec) {
+    inputs.files(fileTree(wireGuardCrate) {
+        include "Cargo.toml", "Cargo.lock", "src/**/*.rs"
+    }, wireGuardBuildScript)
+    inputs.property("abis", providers.environmentVariable("PDALINK_WIREGUARD_ABIS").orElse(""))
+    outputs.dir(wireGuardLibraries)
+    doFirst {
+        delete(wireGuardLibraries.get().asFile)
+        environment "ANDROID_NDK_HOME", System.getenv("ANDROID_NDK_HOME") ?: android.ndkDirectory.absolutePath
+        commandLine "bash", wireGuardBuildScript, wireGuardLibraries.get().asFile
+    }
+}
+tasks.named("preBuild").configure { dependsOn buildWireGuard }
 
 dependencies {
     implementation "com.google.zxing:core:3.5.3"

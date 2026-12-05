@@ -15,6 +15,7 @@ RES_FLAT="$OUT_DIR/resources.zip"
 KEYSTORE="$ROOT/android/app/build/debug.keystore"
 LEGACY_KEYSTORE="$OUT_DIR/debug.keystore"
 ZXING_JAR="$ROOT/.tools/android-deps/core-3.5.3.jar"
+NATIVE_DIR="$OUT_DIR/native"
 
 require_file() {
   if [[ ! -e "$1" ]]; then
@@ -67,6 +68,7 @@ fi
 
 rm -rf "$OUT_DIR"
 mkdir -p "$GEN_DIR" "$CLASS_DIR" "$DEX_DIR"
+ANDROID_HOME="$SDK_DIR" "$ROOT/tools/build_android_wireguard.sh" "$NATIVE_DIR/lib"
 
 LINK_INPUTS=()
 if [[ -d "$RES_DIR" ]]; then
@@ -112,18 +114,26 @@ if command -v zip >/dev/null 2>&1; then
     cd "$DEX_DIR"
     zip -q -u "$OUT_DIR/app-with-dex.apk" classes.dex
   )
+  (
+    cd "$NATIVE_DIR"
+    zip -q -0 -u "$OUT_DIR/app-with-dex.apk" lib/*/libpdalink_wireguard.so
+  )
 else
-  python3 - "$OUT_DIR/app-with-dex.apk" "$DEX_DIR/classes.dex" <<'PY'
+  python3 - "$OUT_DIR/app-with-dex.apk" "$DEX_DIR/classes.dex" "$NATIVE_DIR" <<'PY'
 import sys
 import zipfile
+from pathlib import Path
 
-apk_path, dex_path = sys.argv[1:3]
+apk_path, dex_path, native = sys.argv[1:4]
+native_dir = Path(native)
 with zipfile.ZipFile(apk_path, "a", compression=zipfile.ZIP_STORED) as apk:
     apk.write(dex_path, "classes.dex")
+    for library in sorted(native_dir.glob("lib/*/libpdalink_wireguard.so")):
+        apk.write(library, library.relative_to(native_dir))
 PY
 fi
 
-"$BUILD_TOOLS/zipalign" -p -f 4 "$OUT_DIR/app-with-dex.apk" "$OUT_DIR/app-aligned.apk"
+"$BUILD_TOOLS/zipalign" -P 16 -f 4 "$OUT_DIR/app-with-dex.apk" "$OUT_DIR/app-aligned.apk"
 
 if [[ ! -f "$KEYSTORE" ]]; then
   keytool -genkeypair \

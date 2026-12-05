@@ -170,7 +170,7 @@ yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
 set -o pipefail
 "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
   "platform-tools" \
-  "platforms;android-35" \
+  "platforms;android-35" "ndk;28.2.13676358" \
   "build-tools;35.0.0"
 
 cat <<EOF
