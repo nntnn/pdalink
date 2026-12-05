@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+const READY_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(45);
+
 mod aoa;
 #[cfg(target_os = "linux")]
 mod app;

@@ -24,6 +24,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    READY_PROBE_INTERVAL,
     app::{Result, problem},
     state::{self, PROXY_READY},
 };
@@ -35,7 +36,7 @@ const TUN_ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 54);
 const VIRTUAL_DNS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
 const MTU: u16 = 1400;
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
-const PROBE_INTERVAL: Duration = Duration::from_secs(5);
+const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(clap::Args)]
@@ -274,7 +275,7 @@ async fn supervise(
                 );
             }
         }
-        retry = Instant::now() + PROBE_INTERVAL;
+        retry = Instant::now() + RETRY_INTERVAL;
         if wait_or_stop(CHECK_INTERVAL, stop).await {
             break;
         }
@@ -339,7 +340,7 @@ async fn watch_link(
     route: &Route,
     stop: &CancellationToken,
 ) {
-    let mut next_probe = Instant::now() + PROBE_INTERVAL;
+    let mut next_probe = Instant::now() + READY_PROBE_INTERVAL;
     while !wait_or_stop(CHECK_INTERVAL, stop).await {
         if ready_link(state_file).await.as_ref() != Some(&(proxy, route.clone())) {
             return;
@@ -348,7 +349,7 @@ async fn watch_link(
             if !healthy(proxy, route, stop).await {
                 return;
             }
-            next_probe = Instant::now() + PROBE_INTERVAL;
+            next_probe = Instant::now() + READY_PROBE_INTERVAL;
         }
     }
 }

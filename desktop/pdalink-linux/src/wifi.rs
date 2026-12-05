@@ -330,6 +330,15 @@ impl Wifi<'_> {
         Ok((record, discovery))
     }
 
+    pub async fn check_link(&self, profile: &ConnectionProfile) -> Result<()> {
+        let registration = Registration::load(self.paths)?
+            .filter(|registration| registration.ssid == profile.ssid)
+            .ok_or_else(|| problem("no registered Wi-Fi link"))?;
+        let nm = NetworkManager::connect().await?;
+        verify_link(&nm, &registration, profile).await?;
+        Ok(())
+    }
+
     pub async fn join(
         &self,
         profile: &ConnectionProfile,

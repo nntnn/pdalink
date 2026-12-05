@@ -15,7 +15,7 @@ use tokio::{process::Command, time};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    aoa,
+    READY_PROBE_INTERVAL, aoa,
     app::{Result, problem},
     state::{self, PROXY_READY},
 };
@@ -24,7 +24,6 @@ const ADB_REMOTE_PORT: u16 = 8000;
 const ADB_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY: Duration = Duration::from_secs(2);
 const CHECK: Duration = Duration::from_millis(400);
-const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
@@ -218,7 +217,7 @@ async fn monitor(
             state::publish_at(state_file, &mut status)?;
             next_probe = time::Instant::now()
                 + if status.connection.ready() {
-                    PROBE_INTERVAL
+                    READY_PROBE_INTERVAL
                 } else {
                     RETRY
                 };

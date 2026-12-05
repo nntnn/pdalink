@@ -1,10 +1,13 @@
 use std::{io, time::Duration};
 
 use pdalink_core::{ConnectionProfile, Paths, RetryPolicy, RuntimeState, Secret};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    READY_PROBE_INTERVAL,
     app::Result,
+    state::PROXY_READY,
     wifi::{
         DEFAULT_TIMEOUT, JoinOptions, RegisteredPeer, Wifi, load_profile, wait_for_registered_peer,
     },
@@ -91,6 +94,7 @@ pub async fn supervise(
     let mut failures = 0u32;
     let mut pac_failures = 0u32;
     let mut discovered = None;
+    let mut next_probe = Instant::now();
     while !daemon.is_cancelled() {
         let requested = enabled(paths)?;
         if !requested {
@@ -104,6 +108,7 @@ pub async fn supervise(
             failures = 0;
             pac_failures = 0;
             discovered = None;
+            next_probe = Instant::now();
             tokio::select! {
                 () = daemon.cancelled() => break,
                 () = wake.notified() => {}
@@ -122,27 +127,36 @@ pub async fn supervise(
         let cancel = daemon.child_token();
         let recycle_native_link = pac_failures >= 1;
         let peer_hint = discovered.take();
+        let probe_deadline = next_probe;
         let operation = async {
-            Wifi::wait_for_lock(paths, &cancel)
-                .await?
-                .join(
-                    &profile,
-                    JoinOptions {
-                        iface: None,
-                        timeout: DEFAULT_TIMEOUT,
-                        cancel: &cancel,
-                        background: true,
-                        recycle_native_link,
-                        discovered: peer_hint,
-                    },
-                )
-                .await
+            let wifi = Wifi::wait_for_lock(paths, &cancel).await?;
+            if Instant::now() < probe_deadline {
+                let current = RuntimeState::load(&paths.state_file())?;
+                if current.mode == PROXY_READY
+                    && current.proxy_url == profile.proxy.url()
+                    && wifi.check_link(&profile).await.is_ok()
+                {
+                    return Ok(false);
+                }
+            }
+            wifi.join(
+                &profile,
+                JoinOptions {
+                    iface: None,
+                    timeout: DEFAULT_TIMEOUT,
+                    cancel: &cancel,
+                    background: true,
+                    recycle_native_link,
+                    discovered: peer_hint,
+                },
+            )
+            .await?;
+            Ok::<_, crate::app::Error>(true)
         };
         let watch = async {
             while !cancel.is_cancelled() && enabled(paths).unwrap_or(false) {
                 tokio::select! {
                     () = cancel.cancelled() => break,
-                    () = wake.notified() => {}
                     () = tokio::time::sleep(CONTROL_INTERVAL) => {}
                 }
             }
@@ -156,37 +170,46 @@ pub async fn supervise(
         if cancel.is_cancelled() || !enabled(paths)? {
             continue;
         }
-        let (delay, watch_group) = if result.is_ok() {
-            failures = 0;
-            pac_failures = 0;
-            (CHECK_INTERVAL, false)
-        } else {
-            let state = RuntimeState::load(&paths.state_file())?;
-            let link_ready = state
-                .health
-                .get("wifi_link")
-                .is_some_and(|value| value == "ready");
-            if link_ready
-                && state
-                    .health
-                    .get("pac")
-                    .is_some_and(|value| value != "ready")
-            {
-                pac_failures = (pac_failures + 1) % 2;
-            } else {
+        match result {
+            Ok(probed) => {
+                failures = 0;
                 pac_failures = 0;
+                if probed {
+                    next_probe = Instant::now() + READY_PROBE_INTERVAL;
+                }
+                tokio::select! {
+                    result = wait(paths, daemon, CHECK_INTERVAL) => result?,
+                    () = wake.notified() => next_probe = Instant::now(),
+                }
             }
-            failures = failures.saturating_add(1);
-            let delay = RetryPolicy::AutoConnect
-                .next_delay(failures)
-                .expect("automatic retries are unbounded");
-            eprintln!(
-                "Wi-Fi Direct retry {failures}: backoff {}s",
-                delay.as_secs()
-            );
-            (delay, !link_ready)
-        };
-        discovered = backoff(paths, &profile, daemon, wake, delay, watch_group).await?;
+            Err(_) => {
+                next_probe = Instant::now();
+                let state = RuntimeState::load(&paths.state_file())?;
+                let link_ready = state
+                    .health
+                    .get("wifi_link")
+                    .is_some_and(|value| value == "ready");
+                if link_ready
+                    && state
+                        .health
+                        .get("pac")
+                        .is_some_and(|value| value != "ready")
+                {
+                    pac_failures = (pac_failures + 1) % 2;
+                } else {
+                    pac_failures = 0;
+                }
+                failures = failures.saturating_add(1);
+                let delay = RetryPolicy::AutoConnect
+                    .next_delay(failures)
+                    .expect("automatic retries are unbounded");
+                eprintln!(
+                    "Wi-Fi Direct retry {failures}: backoff {}s",
+                    delay.as_secs()
+                );
+                discovered = backoff(paths, &profile, daemon, wake, delay, !link_ready).await?;
+            }
+        }
     }
     if active {
         let cleanup = CancellationToken::new();
