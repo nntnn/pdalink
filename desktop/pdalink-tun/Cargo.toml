@@ -9,5 +9,5 @@ publish.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-# This release matches eed123fbbec06295bf83f9be36d5a0f64ed9a8cb in tools/build_ios.sh.
-tun2proxy = { version = "=0.8.2", default-features = false }
+# Newer desktop release returns no IPv6 DNS data on IPv4-only virtual DNS.
+tun2proxy = { version = "=0.8.7", default-features = false }

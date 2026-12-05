@@ -8,7 +8,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 pub use restore::RouteDnsGuard;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
-use tun2proxy::{ArgDns, ArgProxy, Args, ProxyType};
+use tun2proxy::{ArgDns, Args, ProxyParameters, ProxyType};
 
 #[derive(Debug, thiserror::Error)]
 pub enum TunnelError {
@@ -60,9 +60,9 @@ where
 
 fn tunnel_args(proxy: SocketAddrV4, dns: Ipv4Addr) -> Args {
     let mut args = Args::default();
-    args.proxy(ArgProxy {
+    args.proxy(ProxyParameters {
         proxy_type: ProxyType::Http,
-        addr: proxy.into(),
+        addr: Some(std::net::SocketAddr::V4(proxy).into()),
         credentials: None,
     })
     .dns(ArgDns::Virtual)
@@ -81,7 +81,10 @@ mod tests {
         let proxy = "192.168.49.1:8001".parse().unwrap();
         let dns = "10.0.0.1".parse().unwrap();
         let args = tunnel_args(proxy, dns);
-        assert_eq!(args.proxy.addr, std::net::SocketAddr::V4(proxy));
+        assert_eq!(
+            args.proxy.addr,
+            Some(std::net::SocketAddr::V4(proxy).into())
+        );
         assert_eq!(args.proxy.proxy_type, ProxyType::Http);
         assert_eq!(args.dns, ArgDns::Virtual);
         assert_eq!(args.dns_addr, std::net::IpAddr::V4(dns));
