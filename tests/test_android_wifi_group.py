@@ -136,7 +136,7 @@ class AndroidWifiGroupContractTest(unittest.TestCase):
         ]
         self.assertIn("wifiNativePeerReconnectEnabled = false", stop)
 
-    def test_last_client_recheck_keeps_an_existing_owned_group(self):
+    def test_last_client_drop_has_a_recheck_and_one_guarded_stall_recovery(self):
         self.assertIn(
             "WIFI_DIRECT_CLIENT_DROP_RECOVERY_DELAY_MS = 45000L",
             self.service,
@@ -153,11 +153,23 @@ class AndroidWifiGroupContractTest(unittest.TestCase):
 
         recovery = self.service[
             self.service.index("private void scheduleWifiDirectClientDropRecovery")
-            :self.service.index("private void cancelWifiDirectClientDropRecovery")
+            :self.service.index("private void confirmWifiDirectStall")
         ]
         self.assertIn("WIFI_DIRECT_CLIENT_DROP_RECOVERY_DELAY_MS", recovery)
+        self.assertIn("WIFI_DIRECT_STALL_DELAY_MS", recovery)
         self.assertIn("requestGroupInfo()", recovery)
         self.assertNotIn("recreateWifiDirectGroup", recovery)
+
+        stall = self.service[
+            self.service.index("private void confirmWifiDirectStall")
+            :self.service.index("private void cancelWifiDirectClientDropRecovery")
+        ]
+        self.assertIn("WIFI_DIRECT_STALL_COOLDOWN_MS", stall)
+        self.assertIn("!isCurrentP2pRequest(channel, requestGeneration)", stall)
+        self.assertIn("!isOwnedWifiGroup(group)", stall)
+        self.assertIn("!group.getClientList().isEmpty()", stall)
+        self.assertLess(stall.index("cancelWifiDirectClientDropRecovery()"),
+                        stall.index("recreateWifiDirectGroup("))
 
     def test_missing_group_starts_bounded_retries_without_periodic_polling(self):
         recovery = self.service[
@@ -165,8 +177,9 @@ class AndroidWifiGroupContractTest(unittest.TestCase):
             :self.service.index("private void requestGroupInfo()")
         ]
         self.assertIn("wifiDirectEnabled && !localHotspotEnabled && wifiP2pAvailable", recovery)
-        self.assertIn("wifiGroupRecoveryAttempt >= WIFI_DIRECT_GROUP_RECOVERY_DELAYS_MS.length",
-                      recovery)
+        self.assertIn("restoringSharing ? WIFI_DIRECT_GROUP_RECOVERY_DELAYS_MS.length", recovery)
+        self.assertIn("NORMAL_WIFI_DIRECT_RECOVERY_ATTEMPTS", recovery)
+        self.assertIn("wifiGroupRecoveryAttempt >= attempts", recovery)
         self.assertIn("wifiGroupRecoveryAttempt++", recovery)
         self.assertIn("removeCallbacks(wifiGroupRecovery)", recovery)
         self.assertNotIn("groupWatchdog", self.service)
