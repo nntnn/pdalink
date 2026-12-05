@@ -33,9 +33,11 @@ import (
 )
 
 const (
-	directEndpoint = "192.168.49.1:51820"
-	pacProxy       = "http://192.168.49.1:8001"
-	maxTestBytes   = 100_000_000
+	directEndpoint     = "192.168.49.1:51820"
+	pacProxy           = "http://192.168.49.1:8001"
+	maxTestBytes       = 100_000_000
+	transferTimeout    = 150 * time.Second
+	controlIdleTimeout = transferTimeout + 30*time.Second
 )
 
 type command struct {
@@ -188,7 +190,7 @@ func (zeroBody) Read(buffer []byte) (int, error) {
 func runStream(parent context.Context, client *http.Client, req command) (result streamResult) {
 	begin := time.Now()
 	defer func() { result.ElapsedSeconds = time.Since(begin).Seconds() }()
-	ctx, cancel := context.WithTimeout(parent, 150*time.Second)
+	ctx, cancel := context.WithTimeout(parent, transferTimeout)
 	defer cancel()
 	method := http.MethodGet
 	var payload io.Reader
@@ -312,7 +314,7 @@ func benchmark(ctx context.Context, out *json.Encoder, client *http.Client, req 
 	})
 }
 
-func run(parent context.Context, in io.Reader, output io.Writer, proxy string) error {
+func run(parent context.Context, in io.Reader, output io.Writer, proxy string, idleTimeout time.Duration) error {
 	key, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return errors.New("could not generate client key")
@@ -325,6 +327,8 @@ func run(parent context.Context, in io.Reader, output io.Writer, proxy string) e
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	idle := time.NewTimer(idleTimeout)
+	defer idle.Stop()
 	lines := make(chan []byte)
 	inputError := make(chan error, 1)
 	go func() {
@@ -354,6 +358,8 @@ func run(parent context.Context, in io.Reader, output io.Writer, proxy string) e
 		select {
 		case <-parent.Done():
 			return nil
+		case <-idle.C:
+			return nil
 		case line, open = <-lines:
 			if !open {
 				if err := <-inputError; err != nil {
@@ -370,6 +376,7 @@ func run(parent context.Context, in io.Reader, output io.Writer, proxy string) e
 			sendError("invalid control message")
 			continue
 		}
+		idle.Reset(idleTimeout)
 		switch req.Action {
 		case "configure":
 			if tunnel != nil {
@@ -409,7 +416,7 @@ func run(parent context.Context, in io.Reader, output io.Writer, proxy string) e
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
-	if err := run(ctx, os.Stdin, os.Stdout, pacProxy); err != nil {
+	if err := run(ctx, os.Stdin, os.Stdout, pacProxy, controlIdleTimeout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

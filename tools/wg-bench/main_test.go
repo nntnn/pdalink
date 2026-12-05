@@ -23,7 +23,7 @@ func TestControllerMessages(t *testing.T) {
 		`{"action":"close"}`,
 	}, "\n")
 	var output bytes.Buffer
-	if err := run(context.Background(), strings.NewReader(input), &output, pacProxy); err != nil {
+	if err := run(context.Background(), strings.NewReader(input), &output, pacProxy, controlIdleTimeout); err != nil {
 		t.Fatal(err)
 	}
 	decoder := json.NewDecoder(&output)
@@ -48,7 +48,7 @@ func TestControllerMessages(t *testing.T) {
 		}
 	}
 	output.Reset()
-	if err := run(context.Background(), strings.NewReader(""), &output, pacProxy); err != nil {
+	if err := run(context.Background(), strings.NewReader(""), &output, pacProxy, controlIdleTimeout); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(output.String(), public) {
@@ -166,7 +166,7 @@ func TestActiveBenchmarkStopsOnControlCloseOrCancel(t *testing.T) {
 			defer out.Close()
 			done := make(chan error, 1)
 			go func() {
-				done <- run(ctx, in, out, proxy.URL)
+				done <- run(ctx, in, out, proxy.URL, controlIdleTimeout)
 				out.Close()
 			}()
 			decoder := json.NewDecoder(receive)
@@ -217,5 +217,23 @@ func TestActiveBenchmarkStopsOnControlCloseOrCancel(t *testing.T) {
 				t.Fatal("tunnel controller remained active after cancellation")
 			}
 		})
+	}
+}
+
+func TestControlIdleTimeoutWithOpenPipe(t *testing.T) {
+	in, send := io.Pipe()
+	defer in.Close()
+	defer send.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- run(context.Background(), in, io.Discard, pacProxy, 50*time.Millisecond)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("benchmark client remained active with an idle open pipe")
 	}
 }

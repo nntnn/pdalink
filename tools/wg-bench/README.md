@@ -27,4 +27,5 @@ Use a download origin that supports byte ranges and an upload endpoint accepting
 requested POST. Run the launcher directly in place of SSH when the controller also runs on
 gs43vr. The controller registers a lease with Android through ADB and releases it on exit.
 If the controller loses ADB or encounters PAUSE, it closes the client and the server expires
-the lease. The standard APK is available with the performance build options omitted.
+the lease. The client also exits after three minutes without a controller command so a
+half-open SSH connection cannot keep an idle client running. The standard APK is available with the performance build options omitted.
