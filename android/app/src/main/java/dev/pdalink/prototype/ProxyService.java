@@ -365,7 +365,7 @@ public class ProxyService extends Service {
             startProductUsbBridge();
         }
         getSystemService(NotificationManager.class).cancel(SharingRecoveryReceiver.NOTIFICATION_ID);
-        status("Saved sharing restored: " + modeLabel());
+        status("Restoring saved sharing: " + modeLabel());
         updateNotification();
         return START_STICKY;
     }
@@ -2204,6 +2204,9 @@ public class ProxyService extends Service {
             return primaryMode;
         }
         String wifiMode = wifiTransportLabel();
+        if (!usbProxyEnabled) {
+            return wifiMode;
+        }
         if (currentMode == Mode.PRODUCT_USB) {
             return primaryMode + " + " + wifiMode;
         }
