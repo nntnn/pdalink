@@ -28,7 +28,11 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
-const TCP_BUFFER: usize = 64 * 1024;
+const TCP_STANDARD_BUFFER: usize = 32 * 1024;
+const TCP_WIDE_RX_BUFFER: usize = 128 * 1024;
+const TCP_WIDE_TX_BUFFER: usize = 384 * 1024;
+const MAX_WIDE_TCP: usize = 16;
+const PER_PEER_WIDE_TCP: usize = 8;
 const MAX_TCP: usize = 128;
 const MAX_UDP: usize = 256;
 const PER_PEER_TCP: usize = 64;
@@ -38,6 +42,14 @@ const PER_PEER_DNS_UDP: usize = 96;
 const DNS_UDP_IDLE: Duration = Duration::from_secs(2);
 const FRAME_QUEUE: usize = 128;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+// Reserve room for every standard flow even when all wide slots are in use.
+const fn tcp_payload_capacity(flows: usize, wide: usize) -> usize {
+    (flows - wide) * (2 * TCP_STANDARD_BUFFER) + wide * (TCP_WIDE_RX_BUFFER + TCP_WIDE_TX_BUFFER)
+}
+const _: () = assert!(tcp_payload_capacity(MAX_TCP, MAX_WIDE_TCP) <= MAX_TCP * 128 * 1024);
+const _: () =
+    assert!(tcp_payload_capacity(PER_PEER_TCP, PER_PEER_WIDE_TCP) <= PER_PEER_TCP * 128 * 1024);
 
 #[derive(Clone, Copy)]
 pub struct Policy {
@@ -269,10 +281,12 @@ impl Relay {
                     && self.tcp.keys().filter(|flow| flow.peer == peer).count() < PER_PEER_TCP
                 {
                     let dns = self.dns.clone();
+                    let wide = !key.is_dns() && self.can_use_wide_tcp_buffers(peer);
                     self.tcp.insert(
                         key,
                         TcpFlow::Dialing {
                             syn: packet.to_vec(),
+                            wide,
                             worker: tokio::spawn(connect_upstream(key, dns)),
                         },
                     );
@@ -348,13 +362,19 @@ impl Relay {
         }
     }
 
+    fn can_use_wide_tcp_buffers(&self, peer: u8) -> bool {
+        let wide = self.tcp.iter().filter(|(_, flow)| flow.uses_wide_buffers());
+        wide.clone().count() < MAX_WIDE_TCP
+            && wide.filter(|(key, _)| key.peer == peer).count() < PER_PEER_WIDE_TCP
+    }
+
     pub fn drive(&mut self) {
         let now = self.now();
         let context = &mut Context::from_waker(&self.waker);
         for (key, flow) in &mut self.tcp {
             // Delay the SYN-ACK until the upstream connection succeeds. An unreachable IPv6
             // destination then gets a SYN-RST and the client can race or fall back to IPv4.
-            if let TcpFlow::Dialing { syn, worker } = flow {
+            if let TcpFlow::Dialing { syn, wide, worker } = flow {
                 if self.device.tx.len() >= FRAME_QUEUE {
                     continue;
                 }
@@ -363,8 +383,10 @@ impl Relay {
                 };
                 let syn = std::mem::take(syn);
                 *flow = match result {
-                    Ok(Ok(stream)) => TcpConnection::new(key.remote, stream, &mut self.sockets)
-                        .map_or(TcpFlow::Failed, TcpFlow::Relaying),
+                    Ok(Ok(stream)) => {
+                        TcpConnection::new(key.remote, stream, &mut self.sockets, *wide)
+                            .map_or(TcpFlow::Failed, TcpFlow::Relaying)
+                    }
                     _ => TcpFlow::Failed,
                 };
                 inject_tcp(
@@ -487,10 +509,21 @@ type Stream = Box<dyn AsyncStream>;
 enum TcpFlow {
     Dialing {
         syn: Vec<u8>,
+        wide: bool,
         worker: JoinHandle<io::Result<Stream>>,
     },
     Relaying(TcpConnection),
     Failed,
+}
+
+impl TcpFlow {
+    fn uses_wide_buffers(&self) -> bool {
+        match self {
+            Self::Dialing { wide, .. } => *wide,
+            Self::Relaying(connection) => connection.wide,
+            Self::Failed => false,
+        }
+    }
 }
 
 impl Drop for TcpFlow {
@@ -530,15 +563,26 @@ struct TcpConnection {
     handle: SocketHandle,
     stream: Stream,
     upstream_shutdown: bool,
+    wide: bool,
 }
 
 impl TcpConnection {
-    fn new(remote: SocketAddr, stream: Stream, sockets: &mut SocketSet<'static>) -> Option<Self> {
+    fn new(
+        remote: SocketAddr,
+        stream: Stream,
+        sockets: &mut SocketSet<'static>,
+        wide: bool,
+    ) -> Option<Self> {
+        let (rx_capacity, tx_capacity) = if wide {
+            (TCP_WIDE_RX_BUFFER, TCP_WIDE_TX_BUFFER)
+        } else {
+            (TCP_STANDARD_BUFFER, TCP_STANDARD_BUFFER)
+        };
         let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
-            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+            tcp::SocketBuffer::new(vec![0; rx_capacity]),
+            tcp::SocketBuffer::new(vec![0; tx_capacity]),
         );
-        socket.set_congestion_control(tcp::CongestionControl::Reno);
+        socket.set_congestion_control(tcp::CongestionControl::Cubic);
         socket.set_timeout(Some(StackDuration::from_secs(300)));
         socket.set_keep_alive(Some(StackDuration::from_secs(60)));
         socket.listen((remote.ip(), remote.port())).ok()?;
@@ -546,6 +590,7 @@ impl TcpConnection {
             handle: sockets.add(socket),
             stream,
             upstream_shutdown: false,
+            wide,
         })
     }
 
