@@ -63,6 +63,27 @@ impl fmt::Display for GoJoinFailure {
 
 impl std::error::Error for GoJoinFailure {}
 
+fn formation_problem(
+    frequency: i32,
+    refresh_error: Option<crate::app::Error>,
+) -> crate::app::Error {
+    if (4900..5900).contains(&frequency) {
+        let mut detail = format!(
+            "Wi-Fi Direct group formation failed at {frequency} MHz with home Wi-Fi active"
+        );
+        if let Some(error) = refresh_error {
+            detail.push_str(&format!("; beacon refresh failed: {error}"));
+        }
+        Box::new(GoJoinFailure {
+            code: "go-5ghz-join-failed",
+            frequency,
+            detail,
+        })
+    } else {
+        refresh_error.unwrap_or_else(|| problem("Wi-Fi Direct key negotiation failed"))
+    }
+}
+
 pub async fn wait_for_registered_peer(
     paths: &Paths,
     profile: &ConnectionProfile,
@@ -466,6 +487,7 @@ impl Wifi<'_> {
                 .await?
             }
         };
+        let first_frequency = peer.frequency;
         if let Some(iface) = self
             .join_native_attempt(nm, registration, profile, options, &device, peer)
             .await?
@@ -497,23 +519,18 @@ impl Wifi<'_> {
             Some(expected),
             options.cancel,
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            if options.cancel.is_cancelled() {
+                error
+            } else {
+                formation_problem(first_frequency, Some(error))
+            }
+        })?;
         let frequency = peer.frequency;
-        match self
-            .join_native_attempt(nm, registration, profile, options, &device, peer)
-            .await
-        {
-            Ok(Some(iface)) => Ok(iface),
-            Ok(None) if (4900..5900).contains(&frequency) => Err(Box::new(GoJoinFailure {
-                code: "go-5ghz-join-failed",
-                frequency,
-                detail: format!(
-                    "Wi-Fi Direct group formation failed at {frequency} MHz with home Wi-Fi active"
-                ),
-            })),
-            Ok(None) => Err(problem("Wi-Fi Direct key negotiation failed")),
-            Err(error) => Err(error),
-        }
+        self.join_native_attempt(nm, registration, profile, options, &device, peer)
+            .await?
+            .ok_or_else(|| formation_problem(frequency, None))
     }
 
     async fn join_native_attempt(

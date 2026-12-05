@@ -95,6 +95,7 @@ pub async fn supervise(
     let mut active = false;
     let mut failures = 0u32;
     let mut pac_failures = 0u32;
+    let mut failed_go = None;
     let mut discovered = None;
     let mut next_probe = Instant::now();
     while !daemon.is_cancelled() {
@@ -109,6 +110,7 @@ pub async fn supervise(
             }
             failures = 0;
             pac_failures = 0;
+            failed_go = None;
             discovered = None;
             next_probe = Instant::now();
             tokio::select! {
@@ -176,6 +178,7 @@ pub async fn supervise(
             Ok(probed) => {
                 failures = 0;
                 pac_failures = 0;
+                failed_go = None;
                 if probed {
                     next_probe = Instant::now() + READY_PROBE_INTERVAL;
                 }
@@ -202,9 +205,18 @@ pub async fn supervise(
                     pac_failures = 0;
                 }
                 failures = failures.saturating_add(1);
-                let skip_frequency = error.downcast_ref::<GoJoinFailure>().map(|go| go.frequency);
+                let go_failure = error.downcast_ref::<GoJoinFailure>();
+                let skip_frequency = go_failure
+                    .filter(|go| {
+                        go.code == "go-band-unsupported" || failed_go == Some(go.frequency)
+                    })
+                    .map(|go| go.frequency);
+                failed_go = go_failure.map(|go| go.frequency);
                 let delay = if skip_frequency.is_some() {
                     Duration::from_secs(120)
+                } else if failed_go.is_some() {
+                    // Give a usable channel one quick retry after a transient association loss.
+                    Duration::from_secs(5)
                 } else {
                     RetryPolicy::AutoConnect
                         .next_delay(failures)
