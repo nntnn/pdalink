@@ -305,6 +305,13 @@ final class WireGuardServer {
         });
     }
 
+    void transportStats(Result<long[]> result) {
+        worker.execute(() -> {
+            long[] counters = handle == 0 ? null : WireGuardNative.transportStats(handle);
+            main.post(() -> result.complete(counters));
+        });
+    }
+
     void removeTestPeer(String id, Result<Boolean> result) {
         worker.execute(() -> {
             expireTestPeer();

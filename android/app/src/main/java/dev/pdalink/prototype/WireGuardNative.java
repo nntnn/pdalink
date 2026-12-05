@@ -23,6 +23,7 @@ final class WireGuardNative {
     static native boolean removeTestPeer(long server, int addressSuffix);
 
     static native void removePeer(long server, int addressSuffix);
+    static native long[] transportStats(long server);
     static native long[] peerStats(long server, int addressSuffix);
     static native void stop(long server);
 

@@ -4,6 +4,7 @@ mod dns;
 mod packet;
 mod relay;
 mod tunnel;
+mod udp_send;
 
 #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
 mod test_peer;
@@ -35,6 +36,15 @@ pub struct PeerStats {
     pub tx_bytes: u64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct TransportStats {
+    would_block: u64,
+    no_buffer: u64,
+    retried: u64,
+    dropped: u64,
+    other_errors: u64,
+}
+
 enum Command {
     SetPeer(u8, [u8; 32], mpsc::SyncSender<bool>),
     RemovePeer(u8, mpsc::SyncSender<()>),
@@ -43,6 +53,8 @@ enum Command {
     #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
     RemoveTestPeer(u8, mpsc::SyncSender<bool>),
     Stats(u8, mpsc::SyncSender<PeerStats>),
+    #[cfg(target_os = "android")]
+    TransportStats(mpsc::SyncSender<TransportStats>),
     #[cfg(test)]
     UdpFlows(mpsc::SyncSender<usize>),
     Stop,
@@ -126,6 +138,11 @@ impl Server {
     pub fn peer_stats(&self, suffix: u8) -> PeerStats {
         self.call(|reply| Command::Stats(suffix, reply))
             .unwrap_or_default()
+    }
+
+    #[cfg(target_os = "android")]
+    fn transport_stats(&self) -> TransportStats {
+        self.call(Command::TransportStats).unwrap_or_default()
     }
 
     fn call<T>(&self, command: impl FnOnce(mpsc::SyncSender<T>) -> Command) -> Option<T> {

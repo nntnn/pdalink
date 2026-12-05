@@ -52,6 +52,11 @@ public final class WireGuardPerfReceiver extends BroadcastReceiver {
                         }
                     });
                     break;
+                case "stats":
+                    PendingResult stats = goAsync();
+                    server.transportStats(values -> finish(stats, values != null
+                            && writeStats(output, values)));
+                    break;
                 case "remove":
                     PendingResult removed = goAsync();
                     server.removeTestPeer(lease, ok -> finish(removed, ok));
@@ -95,15 +100,35 @@ public final class WireGuardPerfReceiver extends BroadcastReceiver {
     }
 
     private static boolean writeRegistration(File path, String[] reply) {
-        try (FileOutputStream output = new FileOutputStream(path)) {
-            JSONObject response = new JSONObject()
+        try {
+            return writeResponse(path, new JSONObject()
                     .put("server_public_key", reply[0]).put("endpoint", reply[1])
-                    .put("ipv4", reply[2]).put("ipv6", reply[3]);
+                    .put("ipv4", reply[2]).put("ipv6", reply[3]));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean writeStats(File path, long[] values) {
+        if (values.length != 5) {
+            return false;
+        }
+        try {
+            return writeResponse(path, new JSONObject()
+                    .put("eagain", values[0]).put("enobufs", values[1]).put("retried", values[2])
+                    .put("dropped", values[3]).put("other_errors", values[4]));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean writeResponse(File path, JSONObject response) throws IOException {
+        try (FileOutputStream output = new FileOutputStream(path)) {
             output.write(response.toString().getBytes(StandardCharsets.UTF_8));
             return true;
-        } catch (Exception ignored) {
+        } catch (IOException error) {
             path.delete();
-            return false;
+            throw error;
         }
     }
 

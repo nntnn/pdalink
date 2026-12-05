@@ -217,3 +217,30 @@ extern "system" fn Java_dev_pdalink_prototype_WireGuardNative_stop(
         .and_then(|mut servers| servers.remove(&handle));
     drop(removed);
 }
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_pdalink_prototype_WireGuardNative_transportStats(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jlongArray {
+    let Some(running) = server(handle) else {
+        return ptr::null_mut();
+    };
+    let stats = running.transport_stats();
+    let Ok(array) = env.new_long_array(5) else {
+        return ptr::null_mut();
+    };
+    let values = [
+        stats.would_block,
+        stats.no_buffer,
+        stats.retried,
+        stats.dropped,
+        stats.other_errors,
+    ]
+    .map(|value| value.min(jlong::MAX as u64) as jlong);
+    if env.set_long_array_region(&array, 0, &values).is_err() {
+        return ptr::null_mut();
+    }
+    array.into_raw()
+}

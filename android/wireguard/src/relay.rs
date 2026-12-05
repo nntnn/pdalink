@@ -29,10 +29,10 @@ use tokio::{
 };
 
 const TCP_STANDARD_BUFFER: usize = 32 * 1024;
-const TCP_WIDE_RX_BUFFER: usize = 128 * 1024;
+const TCP_WIDE_RX_BUFFER: usize = 192 * 1024;
 const TCP_WIDE_TX_BUFFER: usize = 384 * 1024;
-const MAX_WIDE_TCP: usize = 16;
-const PER_PEER_WIDE_TCP: usize = 8;
+const MAX_WIDE_TCP: usize = 14;
+const PER_PEER_WIDE_TCP: usize = 7;
 const MAX_TCP: usize = 128;
 const MAX_UDP: usize = 256;
 const PER_PEER_TCP: usize = 64;
@@ -47,9 +47,9 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const fn tcp_payload_capacity(flows: usize, wide: usize) -> usize {
     (flows - wide) * (2 * TCP_STANDARD_BUFFER) + wide * (TCP_WIDE_RX_BUFFER + TCP_WIDE_TX_BUFFER)
 }
-const _: () = assert!(tcp_payload_capacity(MAX_TCP, MAX_WIDE_TCP) <= MAX_TCP * 128 * 1024);
+const _: () = assert!(tcp_payload_capacity(MAX_TCP, MAX_WIDE_TCP) <= 15 * 1024 * 1024);
 const _: () =
-    assert!(tcp_payload_capacity(PER_PEER_TCP, PER_PEER_WIDE_TCP) <= PER_PEER_TCP * 128 * 1024);
+    assert!(tcp_payload_capacity(PER_PEER_TCP, PER_PEER_WIDE_TCP) <= 15 * 1024 * 1024 / 2);
 
 #[derive(Clone, Copy)]
 pub struct Policy {
@@ -583,6 +583,9 @@ impl TcpConnection {
             tcp::SocketBuffer::new(vec![0; tx_capacity]),
         );
         socket.set_congestion_control(tcp::CongestionControl::Cubic);
+        // Full flights still coalesce ACKs during the receive batch. Bound the wait for
+        // an isolated segment or the end of a flight on this short Direct hop.
+        socket.set_ack_delay(Some(StackDuration::from_millis(2)));
         socket.set_timeout(Some(StackDuration::from_secs(300)));
         socket.set_keep_alive(Some(StackDuration::from_secs(60)));
         socket.listen((remote.ip(), remote.port())).ok()?;

@@ -1,4 +1,4 @@
-use crate::{Command, MAX_PEERS, MTU, PeerStats, packet::peer_ip, relay::Relay};
+use crate::{Command, MAX_PEERS, MTU, PeerStats, packet::peer_ip, relay::Relay, udp_send::UdpSend};
 use boringtun::{
     noise::{Packet, Tunn, TunnResult, handshake::parse_handshake_anon, rate_limiter::RateLimiter},
     x25519::{PublicKey, StaticSecret},
@@ -14,7 +14,7 @@ use tokio::{
     time::{Instant, MissedTickBehavior, interval, sleep},
 };
 
-const WIREGUARD_OVERHEAD: usize = 32;
+pub(crate) const WIREGUARD_OVERHEAD: usize = 32;
 const MAX_DATAGRAM: usize = MTU.next_multiple_of(16) + WIREGUARD_OVERHEAD;
 const HANDSHAKES_PER_SECOND: u64 = 64;
 const MAX_RX_BATCH: usize = 32;
@@ -49,7 +49,13 @@ impl Peers {
         }
     }
 
-    fn set_peer(&mut self, suffix: u8, key: [u8; 32], relay: &mut Relay) -> bool {
+    fn set_peer(
+        &mut self,
+        suffix: u8,
+        key: [u8; 32],
+        relay: &mut Relay,
+        send: &mut UdpSend,
+    ) -> bool {
         if !(2..=254).contains(&suffix) {
             return false;
         }
@@ -67,7 +73,7 @@ impl Peers {
             if existing.key == key {
                 return true;
             }
-            relay.remove_peer(suffix);
+            self.remove_peer(suffix, relay, send);
         } else if self.peers.len() == MAX_PEERS {
             return false;
         }
@@ -94,9 +100,16 @@ impl Peers {
         true
     }
 
+    fn remove_peer(&mut self, suffix: u8, relay: &mut Relay, send: &mut UdpSend) {
+        if let Some(peer) = self.peers.remove(&suffix) {
+            send.cancel_peer(peer.index);
+        }
+        relay.remove_peer(suffix);
+    }
+
     fn ingress(
         &mut self,
-        socket: &UdpSocket,
+        send: &mut UdpSend,
         relay: &mut Relay,
         from: SocketAddr,
         ciphertext: &[u8],
@@ -113,7 +126,7 @@ impl Peers {
             {
                 Ok(packet) => packet,
                 Err(TunnResult::WriteToNetwork(cookie)) => {
-                    let _ = socket.send_to(cookie, from);
+                    send.cookie(from, cookie);
                     return;
                 }
                 Err(_) => return,
@@ -159,22 +172,22 @@ impl Peers {
                     || (ciphertext.first() == Some(&2) && packet.first() == Some(&4))
                 {
                     peer.stats.handshake_millis = unix_millis();
-                    peer.endpoint = Some(from);
+                    peer.update_endpoint(from, send);
                     flush = true;
                 }
-                peer.send(socket, from, packet);
+                peer.send(send, from, packet);
             }
             TunnResult::WriteToTunnelV4(ip, source)
                 if IpAddr::V4(source) == peer_ip(suffix, false) =>
             {
-                peer.endpoint = Some(from);
+                peer.update_endpoint(from, send);
                 peer.stats.rx_bytes = peer.stats.rx_bytes.saturating_add(ip.len() as u64);
                 relay.ingress(suffix, ip);
             }
             TunnResult::WriteToTunnelV6(ip, source)
                 if IpAddr::V6(source) == peer_ip(suffix, true) =>
             {
-                peer.endpoint = Some(from);
+                peer.update_endpoint(from, send);
                 peer.stats.rx_bytes = peer.stats.rx_bytes.saturating_add(ip.len() as u64);
                 relay.ingress(suffix, ip);
             }
@@ -182,7 +195,7 @@ impl Peers {
                 if ciphertext.first() == Some(&4) && ciphertext.len() == WIREGUARD_OVERHEAD =>
             {
                 // A zero-length data message still authenticated the peer.
-                peer.endpoint = Some(from);
+                peer.update_endpoint(from, send);
             }
             _ => {}
         }
@@ -190,7 +203,7 @@ impl Peers {
             while let TunnResult::WriteToNetwork(packet) =
                 peer.tunnel.decapsulate(None, &[], &mut buffer)
             {
-                peer.send(socket, from, packet);
+                peer.send(send, from, packet);
             }
         }
     }
@@ -201,7 +214,7 @@ impl Peers {
             .find_map(|(&suffix, peer)| (peer.index == receiver >> 8).then_some(suffix))
     }
 
-    fn egress(&mut self, socket: &UdpSocket, packet: &[u8]) {
+    fn egress(&mut self, send: &mut UdpSend, packet: &[u8]) {
         let Some(destination) = Tunn::dst_address(packet) else {
             return;
         };
@@ -215,11 +228,11 @@ impl Peers {
         };
         let mut buffer = [0u8; MAX_DATAGRAM];
         if let TunnResult::WriteToNetwork(packet) = peer.tunnel.encapsulate(packet, &mut buffer) {
-            peer.send(socket, endpoint, packet);
+            peer.send(send, endpoint, packet);
         }
     }
 
-    fn tick(&mut self, socket: &UdpSocket) {
+    fn tick(&mut self, send: &mut UdpSend) {
         self.rate_limiter.reset_count();
         self.attempted_handshakes = 0;
         let mut buffer = [0u8; MAX_DATAGRAM];
@@ -227,20 +240,28 @@ impl Peers {
             if let Some(endpoint) = peer.endpoint
                 && let TunnResult::WriteToNetwork(packet) = peer.tunnel.update_timers(&mut buffer)
             {
-                peer.send(socket, endpoint, packet);
+                peer.send(send, endpoint, packet);
             }
         }
     }
 }
 
 impl Peer {
-    fn send(&mut self, socket: &UdpSocket, destination: SocketAddr, ciphertext: &[u8]) {
-        if socket.send_to(ciphertext, destination).is_ok() && ciphertext.first() == Some(&4) {
-            self.stats.tx_bytes = self
-                .stats
-                .tx_bytes
-                .saturating_add(ciphertext.len().saturating_sub(WIREGUARD_OVERHEAD) as u64);
+    fn update_endpoint(&mut self, from: SocketAddr, send: &mut UdpSend) {
+        if self.endpoint != Some(from) {
+            send.cancel_peer(self.index);
+            self.endpoint = Some(from);
         }
+    }
+
+    fn send(&mut self, send: &mut UdpSend, destination: SocketAddr, ciphertext: &[u8]) {
+        if send.submit(self.index, destination, ciphertext) && ciphertext.first() == Some(&4) {
+            self.record_tx(ciphertext.len().saturating_sub(WIREGUARD_OVERHEAD) as u64);
+        }
+    }
+
+    fn record_tx(&mut self, bytes: u64) {
+        self.stats.tx_bytes = self.stats.tx_bytes.saturating_add(bytes);
     }
 }
 
@@ -253,12 +274,13 @@ fn unix_millis() -> u64 {
 
 pub async fn run(
     socket: tokio::net::UdpSocket,
-    send: UdpSocket,
+    send_socket: UdpSocket,
     private_key: StaticSecret,
     mut relay: Relay,
     mut commands: mpsc::Receiver<Command>,
 ) {
     let mut peers = Peers::new(private_key);
+    let mut send = UdpSend::new(send_socket);
     #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
     let mut test_peer: Option<crate::test_peer::TestPeer> = None;
     let notify = relay.notifier();
@@ -270,13 +292,15 @@ pub async fn run(
         () => {
             if test_peer.as_ref().is_some_and(|peer| peer.expired()) {
                 let peer = test_peer.take().unwrap();
-                peers.peers.remove(&peer.suffix);
-                relay.remove_peer(peer.suffix);
+                peers.remove_peer(peer.suffix, &mut relay, &mut send);
             }
         };
     }
     loop {
-        let next_poll = relay.next_poll();
+        let next_poll = Instant::now() + relay.next_poll();
+        let next_poll = send
+            .next_retry()
+            .map_or(next_poll, |retry| next_poll.min(retry));
         tokio::select! {
             command = commands.recv() => {
                 #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
@@ -288,7 +312,7 @@ pub async fn run(
                         let _ = reply.send(false);
                         continue;
                     }
-                    let _ = reply.send(peers.set_peer(suffix, key, &mut relay));
+                    let _ = reply.send(peers.set_peer(suffix, key, &mut relay, &mut send));
                 }
                 Some(Command::RemovePeer(suffix, reply)) => {
                     #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
@@ -296,15 +320,14 @@ pub async fn run(
                         let _ = reply.send(());
                         continue;
                     }
-                    peers.peers.remove(&suffix);
-                    relay.remove_peer(suffix);
+                    peers.remove_peer(suffix, &mut relay, &mut send);
                     let _ = reply.send(());
                 }
                 #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
                 Some(Command::AddTestPeer(suffix, key, ttl, reply)) => {
                     let accepted = test_peer.is_none() && !peers.peers.contains_key(&suffix)
                         && crate::test_peer::TestPeer::new(suffix, ttl).is_some_and(|lease| {
-                            if peers.set_peer(suffix, key, &mut relay) {
+                            if peers.set_peer(suffix, key, &mut relay, &mut send) {
                                 test_peer = Some(lease);
                                 true
                             } else {
@@ -318,8 +341,7 @@ pub async fn run(
                     let owned = test_peer.as_ref().is_some_and(|peer| peer.suffix == suffix);
                     if owned {
                         test_peer = None;
-                        peers.peers.remove(&suffix);
-                        relay.remove_peer(suffix);
+                        peers.remove_peer(suffix, &mut relay, &mut send);
                     }
                     let _ = reply.send(owned);
                 }
@@ -327,6 +349,8 @@ pub async fn run(
                     let stats = peers.peers.get(&suffix).map_or_else(PeerStats::default, |peer| peer.stats);
                     let _ = reply.send(stats);
                 }
+                #[cfg(target_os = "android")]
+                Some(Command::TransportStats(reply)) => { let _ = reply.send(send.stats()); }
                 #[cfg(test)]
                 Some(Command::UdpFlows(reply)) => { let _ = reply.send(relay.udp_flows()); }
                 Some(Command::Stop) | None => break,
@@ -337,10 +361,10 @@ pub async fn run(
                     Ok((size, source)) => {
                         #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
                         expire_test_peer!();
-                        peers.ingress(&send, &mut relay, source, &ciphertext[..size]);
+                        peers.ingress(&mut send, &mut relay, source, &ciphertext[..size]);
                         for _ in 1..MAX_RX_BATCH {
                             let Ok((size, source)) = socket.try_recv_from(&mut ciphertext) else { break };
-                            peers.ingress(&send, &mut relay, source, &ciphertext[..size]);
+                            peers.ingress(&mut send, &mut relay, source, &ciphertext[..size]);
                         }
                     }
                     Err(_) => sleep(Duration::from_millis(100)).await,
@@ -351,15 +375,22 @@ pub async fn run(
             _ = tick.tick() => {
                 #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
                 expire_test_peer!();
-                peers.tick(&send)
+                peers.tick(&mut send)
             },
-            _ = tokio::time::sleep_until(Instant::now() + next_poll) => {}
+            _ = tokio::time::sleep_until(next_poll) => {}
         }
         #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
         expire_test_peer!();
+        send.flush_due(|index, bytes| {
+            if let Some(suffix) = peers.find_index(index << 8)
+                && let Some(peer) = peers.peers.get_mut(&suffix)
+            {
+                peer.record_tx(bytes);
+            }
+        });
         relay.drive();
         while let Some(packet) = relay.take_packet() {
-            peers.egress(&send, &packet);
+            peers.egress(&mut send, &packet);
         }
     }
 }
