@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+mod aoa;
+#[cfg(target_os = "linux")]
 mod app;
 #[cfg(target_os = "linux")]
 mod auto;
@@ -16,6 +18,8 @@ mod state;
 mod supplicant;
 #[cfg(target_os = "linux")]
 mod system;
+#[cfg(target_os = "linux")]
+mod usb;
 #[cfg(target_os = "linux")]
 mod wifi;
 

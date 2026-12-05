@@ -237,11 +237,31 @@ fn legacy_string(value: &Value) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkTransport {
+    Adb,
+    Aoa,
+    #[default]
+    Direct,
+}
+
+impl LinkTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Adb => "adb",
+            Self::Aoa => "aoa",
+            Self::Direct => "direct",
+        }
+    }
+}
+
 /// The current Rust state can also read the legacy Python watcher state.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct RuntimeState {
     pub mode: String,
+    pub transport: LinkTransport,
     pub device_serial: String,
     pub device_state: String,
     pub forward_owned: bool,
@@ -265,6 +285,7 @@ impl Default for RuntimeState {
     fn default() -> Self {
         Self {
             mode: "init".into(),
+            transport: LinkTransport::Direct,
             device_serial: String::new(),
             device_state: String::new(),
             forward_owned: false,

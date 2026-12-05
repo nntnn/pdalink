@@ -5,10 +5,10 @@ mod secret;
 mod state;
 mod uri;
 
-pub use config::{ConfigError, Paths, RuntimeState, TrustedDevices, UserConfig};
+pub use config::{ConfigError, LinkTransport, Paths, RuntimeState, TrustedDevices, UserConfig};
 pub use probe::{
-    DEFAULT_PROBE_TARGET, HttpsProbe, ProbeError, fetch_pac, probe_https, validate_pac,
-    validate_pac_response, verified_probe,
+    DEFAULT_PROBE_TARGET, HttpsProbe, ProbeError, fetch_pac, loopback_pac, probe_https,
+    validate_pac, validate_pac_response, verified_probe,
 };
 #[cfg(target_os = "linux")]
 pub use probe::{fetch_pac_on_interface, verified_probe_on_interface};

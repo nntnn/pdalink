@@ -1,13 +1,19 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
-use pdalink_core::{Paths, RuntimeState, Transport};
+use pdalink_core::{Paths, Transport};
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use zbus::{fdo, object_server::SignalEmitter};
 
 use crate::{
     app::{Error, Result, problem},
-    auto, state,
+    auto, state, usb,
     wifi::{DEFAULT_TIMEOUT, JoinOptions, Wifi, load_profile},
 };
 
@@ -19,6 +25,7 @@ struct Supervisor {
     cancel: CancellationToken,
     wake: Arc<Notify>,
     actions: Arc<Mutex<()>>,
+    usb_requested: Arc<AtomicBool>,
 }
 
 #[zbus::interface(name = "dev.pdalink.Client1")]
@@ -32,9 +39,8 @@ impl Supervisor {
     }
 
     fn connect_usb(&self) -> fdo::Result<()> {
-        Err(fdo::Error::NotSupported(
-            "Rust USB supervision is unavailable".into(),
-        ))
+        self.usb_requested.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     fn connect_hotspot(&self) -> fdo::Result<()> {
@@ -59,6 +65,7 @@ impl Supervisor {
         auto::set_enabled(&self.paths, enabled).map_err(action_failed)?;
         self.wake.notify_one();
         if !enabled {
+            self.usb_requested.store(false, Ordering::Relaxed);
             let paths = self.paths.clone();
             let actions = self.actions.clone();
             let cancel = self.cancel.clone();
@@ -122,7 +129,7 @@ impl Supervisor {
 
 fn status(paths: &Paths) -> Result<String> {
     Ok(serde_json::to_string(&state::gtk(
-        &RuntimeState::load(&paths.state_file())?,
+        &state::active(paths)?,
         auto::enabled(paths)?,
     ))?)
 }
@@ -134,6 +141,7 @@ fn action_failed(error: Error) -> fdo::Error {
 pub async fn run(paths: Paths, cancel: &CancellationToken) -> Result<()> {
     let actions = Arc::new(Mutex::new(()));
     let wake = Arc::new(Notify::new());
+    let usb_requested = Arc::new(AtomicBool::new(false));
     let bus = zbus::connection::Builder::session()?
         .serve_at(
             OBJECT_PATH,
@@ -142,6 +150,7 @@ pub async fn run(paths: Paths, cancel: &CancellationToken) -> Result<()> {
                 cancel: cancel.clone(),
                 wake: Arc::clone(&wake),
                 actions: Arc::clone(&actions),
+                usb_requested: Arc::clone(&usb_requested),
             },
         )?
         .method_timeout(Duration::from_secs(5))
@@ -166,21 +175,49 @@ pub async fn run(paths: Paths, cancel: &CancellationToken) -> Result<()> {
     let mut previous = status(&paths)?;
     let mut interval = tokio::time::interval(Duration::from_millis(200));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let worker = auto::supervise(&paths, cancel, &wake);
-    tokio::pin!(worker);
-    loop {
+    let control = cancel.child_token();
+    let worker = auto::supervise(&paths, &control, &wake);
+    let usb = usb::watch(&paths, &control, || {
+        Ok(usb_requested.load(Ordering::Relaxed) || auto::enabled(&paths)?)
+    });
+    let workers = async {
+        tokio::pin!(worker, usb);
         tokio::select! {
             result = &mut worker => {
+                control.cancel();
+                usb.await?;
+                result
+            }
+            result = &mut usb => {
+                control.cancel();
+                worker.await?;
+                result
+            }
+        }
+    };
+    tokio::pin!(workers);
+    let result = loop {
+        tokio::select! {
+            result = &mut workers => {
                 let _finished = actions.lock().await;
                 return result;
             }
             _ = interval.tick() => {
-                let current = status(&paths)?;
+                let current = match status(&paths) {
+                    Ok(current) => current,
+                    Err(error) => break Err(error),
+                };
                 if current != previous {
-                    Supervisor::state_changed(interface.signal_emitter(), &current).await?;
+                    if let Err(error) = Supervisor::state_changed(interface.signal_emitter(), &current).await {
+                        break Err(error.into());
+                    }
                     previous = current;
                 }
             }
         }
-    }
+    };
+    control.cancel();
+    let _ = workers.await;
+    let _finished = actions.lock().await;
+    result
 }

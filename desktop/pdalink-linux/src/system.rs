@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     app::{Result, problem},
-    state::PROXY_READY,
+    state::{self, PROXY_READY},
 };
 
 const RUNTIME_DIR: &str = "/run/pdalink-rust";
@@ -305,7 +305,13 @@ fn read_ready_proxy(state_file: &Path) -> Option<ProxyEndpoint> {
 }
 
 async fn ready_link(state_file: &Path) -> Option<(ProxyEndpoint, Route)> {
-    let proxy = read_ready_proxy(state_file)?;
+    let usb = if state::usb_state_is_live(state_file) {
+        read_ready_proxy(&state::usb_state_path(state_file))
+            .filter(|proxy| proxy.address().ip().is_loopback())
+    } else {
+        None
+    };
+    let proxy = usb.or_else(|| read_ready_proxy(state_file))?;
     let route = route_to(proxy).await?;
     (route.gateway.is_none() && route.dev != TUN_NAME).then_some((proxy, route))
 }

@@ -342,11 +342,22 @@ pub fn validate_pac(body: &str, endpoint: ProxyEndpoint) -> Result<(), ProbeErro
     );
     let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
     let script = normalized.trim_end_matches('\n');
-    if script == legacy || script == wifi_direct_pac(&host, endpoint) {
+    if script == legacy
+        || script == wifi_direct_pac(&host, endpoint)
+        || loopback_pac(endpoint).is_some_and(|pac| script == pac)
+    {
         Ok(())
     } else {
         Err(ProbeError::EndpointMismatch)
     }
+}
+
+/// PAC for a connected host-local transport. An unavailable bridge must not
+/// silently send the traffic over the desktop's regular internet connection.
+pub fn loopback_pac(endpoint: ProxyEndpoint) -> Option<String> {
+    endpoint.address().ip().is_loopback().then(|| {
+        format!("function FindProxyForURL(url, host) {{\n  return \"PROXY {endpoint}\";\n}}")
+    })
 }
 
 // Keep the accepted Wi-Fi Direct script aligned with HttpProxyServer.wifiDirectPac.

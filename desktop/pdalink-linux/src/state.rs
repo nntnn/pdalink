@@ -1,6 +1,13 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    fs::{OpenOptions, TryLockError},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-use pdalink_core::{CheckState, Paths, RuntimeState};
+use rustix::fs::OFlags;
+
+use pdalink_core::{CheckState, LinkTransport, Paths, RuntimeState};
 use serde_json::{Value, json};
 
 use crate::app::Result;
@@ -9,11 +16,55 @@ pub const PROXY_READY: &str = "proxy-ready";
 pub const RECOVERING: &str = "recovering-wifi-direct";
 
 pub fn publish(paths: &Paths, state: &mut RuntimeState) -> Result<()> {
+    publish_at(&paths.state_file(), state)
+}
+
+pub fn usb_state_path(state_file: &Path) -> PathBuf {
+    state_file.with_extension("usb.json")
+}
+
+pub fn usb_lock_path(state_file: &Path) -> PathBuf {
+    state_file.with_extension("usb.lock")
+}
+
+pub fn usb_state_is_live(state_file: &Path) -> bool {
+    let Ok(owner) = OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(usb_lock_path(state_file))
+    else {
+        return false;
+    };
+    owner.metadata().is_ok_and(|meta| meta.is_file())
+        && matches!(owner.try_lock_shared(), Err(TryLockError::WouldBlock))
+}
+
+pub fn active(paths: &Paths) -> Result<RuntimeState> {
+    let path = paths.state_file();
+    let direct = RuntimeState::load(&path)?;
+    if usb_state_is_live(&path) {
+        let usb = RuntimeState::load(&usb_state_path(&path))?;
+        if usb.connection.ready() || (!direct.connection.ready() && usb.mode != "waiting-usb") {
+            return Ok(usb);
+        }
+    }
+    Ok(direct)
+}
+
+pub fn publish_at(path: &Path, state: &mut RuntimeState) -> Result<()> {
+    state
+        .health
+        .insert("transport".into(), state.transport.as_str().into());
     let health = &state.connection;
+    let wifi_link = if state.transport == LinkTransport::Direct {
+        health.link
+    } else {
+        CheckState::Pending
+    };
     state.health.extend(
         [
             ("link", health.link),
-            ("wifi_link", health.link),
+            ("wifi_link", wifi_link),
             ("pac", health.proxy),
             ("proxy", health.proxy),
             ("https", health.https),
@@ -27,7 +78,7 @@ pub fn publish(paths: &Paths, state: &mut RuntimeState) -> Result<()> {
         .health
         .entry("listener".into())
         .or_insert_with(|| "pending".into());
-    let previous = RuntimeState::load(&paths.state_file())?;
+    let previous = RuntimeState::load(path)?;
     let now = timestamp();
     state.last_transition_at = previous.last_transition_at.clone();
     state.last_success_at = previous.last_success_at.clone();
@@ -44,7 +95,7 @@ pub fn publish(paths: &Paths, state: &mut RuntimeState) -> Result<()> {
     state.updated_at = previous.updated_at.clone();
     if previous != *state {
         state.updated_at = now;
-        state.save(&paths.state_file())?;
+        state.save(path)?;
     }
     Ok(())
 }
@@ -59,6 +110,7 @@ fn timestamp() -> String {
 pub fn public(state: &RuntimeState) -> Value {
     json!({
         "mode": state.mode,
+        "transport": state.transport,
         "device_state": state.device_state,
         "forward_owned": state.forward_owned,
         "service_owned": state.service_owned,

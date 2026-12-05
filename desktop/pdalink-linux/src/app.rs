@@ -5,14 +5,14 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use pdalink_core::{Paths, RuntimeState, parse_connection_uri};
+use pdalink_core::{LinkTransport, Paths, RuntimeState, parse_connection_uri, verified_probe};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::{
     auto, daemon, network_manager,
     state::{self, PROXY_READY},
-    supplicant, system,
+    supplicant, system, usb,
     wifi::{DEFAULT_TEST_URL, JoinOptions, Wifi, link_status, load_profile},
 };
 
@@ -47,7 +47,12 @@ enum Command {
         #[command(subcommand)]
         command: WifiCommand,
     },
-    /// Run an HTTPS request through the imported proxy
+    /// Supervise a USB connection in the foreground
+    Usb {
+        #[command(subcommand)]
+        command: UsbCommand,
+    },
+    /// Run an HTTPS request through the active proxy
     Proxy {
         #[command(subcommand)]
         command: ProxyCommand,
@@ -132,6 +137,15 @@ enum AutoConnect {
 }
 
 #[derive(Subcommand)]
+enum UsbCommand {
+    /// Run until interrupted. Auto prefers an authorized USB ADB connection.
+    Run {
+        #[arg(long, value_enum, default_value = "auto")]
+        transport: usb::Preference,
+    },
+}
+
+#[derive(Subcommand)]
 enum ProxyCommand {
     Test(Probe),
 }
@@ -176,10 +190,7 @@ async fn dispatch(command: Command, paths: Paths, cancel: &CancellationToken) ->
         Command::Status(output)
         | Command::Connection {
             command: Connection::Status(output),
-        } => print_json(
-            &state::public(&RuntimeState::load(&paths.state_file())?),
-            output.json,
-        ),
+        } => print_json(&state::public(&state::active(&paths)?), output.json),
         Command::Wifi {
             command: WifiCommand::Join(join),
         } => {
@@ -235,18 +246,42 @@ async fn dispatch(command: Command, paths: Paths, cancel: &CancellationToken) ->
             let status = link_status(&paths, interface.iface.as_deref()).await?;
             print_json(&status, output.json)
         }
+        Command::Usb {
+            command: UsbCommand::Run { transport },
+        } => usb::run(&paths, transport, cancel).await,
         Command::Proxy {
             command: ProxyCommand::Test(options),
-        }
-        | Command::Wifi {
-            command: WifiCommand::Test(options),
         } => {
-            let status = probe(&paths, options, cancel).await?;
-            if status.mode == PROXY_READY {
-                return Ok(());
+            let mut status = state::active(&paths)?;
+            if status.transport == LinkTransport::Direct {
+                return test_result(probe(&paths, options, cancel).await?);
             }
-            Err(problem("proxy test failed"))
+            if status.proxy_url.is_empty() {
+                print_json(&state::public(&status), options.output.json)?;
+                return test_result(status);
+            }
+            status.connection = verified_probe(
+                status.proxy_url.parse()?,
+                &options.url,
+                options.verify_timeout,
+                cancel,
+            )
+            .await?;
+            if status.connection.ready() {
+                status.mode = PROXY_READY.into();
+                status.last_error.clear();
+                status.last_error_code.clear();
+            } else {
+                status.mode = "recovering-usb".into();
+                status.last_error = status.connection.last_error.clone().unwrap_or_default();
+                status.last_error_code = "usb-https-probe".into();
+            }
+            print_json(&state::public(&status), options.output.json)?;
+            test_result(status)
         }
+        Command::Wifi {
+            command: WifiCommand::Test(options),
+        } => test_result(probe(&paths, options, cancel).await?),
         Command::System {
             command: SystemCommand::Start(options),
         } => system::start(&paths, options, cancel).await,
@@ -259,6 +294,14 @@ async fn dispatch(command: Command, paths: Paths, cancel: &CancellationToken) ->
         Command::Daemon => daemon::run(paths, cancel).await,
         Command::WpaOperation => supplicant::authorized_operation().await,
         Command::NmOperation => network_manager::authorized_operation().await,
+    }
+}
+
+fn test_result(status: RuntimeState) -> Result<()> {
+    if status.mode == PROXY_READY {
+        Ok(())
+    } else {
+        Err(problem("proxy test failed"))
     }
 }
 
