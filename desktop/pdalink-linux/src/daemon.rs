@@ -114,6 +114,7 @@ impl Supervisor {
                             background: false,
                             recycle_native_link: true,
                             discovered: None,
+                            peer_recovery: None,
                         },
                     )
                     .await

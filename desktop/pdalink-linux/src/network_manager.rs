@@ -245,6 +245,17 @@ impl NetworkManager {
             .await?)
     }
 
+    pub async fn device_changes(
+        &self,
+        path: &OwnedObjectPath,
+    ) -> Result<zbus::proxy::SignalStream<'static>> {
+        Ok(self
+            .proxy(path.as_str(), DEVICE)
+            .await?
+            .receive_signal("StateChanged")
+            .await?)
+    }
+
     pub async fn active_uuid(&self, path: &OwnedObjectPath) -> Result<Option<Uuid>> {
         let active: OwnedObjectPath = self
             .proxy(path.as_str(), DEVICE)

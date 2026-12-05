@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use pdalink_core::{
     CheckState, ConnectionProfile, Paths, RuntimeState, Secret, Security, Transport,
     parse_connection_uri, verified_probe_on_interface,
@@ -40,12 +40,95 @@ pub struct JoinOptions<'a> {
     pub background: bool,
     pub recycle_native_link: bool,
     pub discovered: Option<RegisteredPeer>,
+    pub peer_recovery: Option<&'a mut PeerRecovery>,
 }
 
 pub struct RegisteredPeer {
     owner: Uuid,
     observed_at: Instant,
     peer: Peer,
+}
+
+#[derive(Debug)]
+pub struct PeerNotFound {
+    owner: Uuid,
+    beacon: (String, i32),
+}
+
+impl fmt::Display for PeerNotFound {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            output,
+            "Wi-Fi Direct beacon visible on {} MHz but P2P peer not found",
+            self.beacon.1
+        )
+    }
+}
+
+impl std::error::Error for PeerNotFound {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerRecoveryStep {
+    Flush,
+    Recreate,
+    Managed,
+}
+
+#[derive(Default)]
+pub struct PeerRecovery {
+    failure: Option<(PeerNotFound, Instant)>,
+    misses: u8,
+    steps_taken: u8,
+}
+
+impl PeerRecovery {
+    pub fn record_miss(&mut self, error: &PeerNotFound) {
+        if !self.matches(error.owner, &error.beacon.0, error.beacon.1) {
+            *self = Self::default();
+        }
+        self.misses = self.misses.saturating_add(1);
+        self.failure = Some((
+            PeerNotFound {
+                owner: error.owner,
+                beacon: error.beacon.clone(),
+            },
+            Instant::now(),
+        ));
+    }
+
+    fn matches(&self, owner: Uuid, bssid: &str, frequency: i32) -> bool {
+        self.failure.as_ref().is_some_and(|(error, seen)| {
+            error.owner == owner
+                && error.beacon.0 == bssid
+                && error.beacon.1 == frequency
+                && seen.elapsed() < Duration::from_secs(300)
+        })
+    }
+
+    fn next_step(&mut self, owner: Uuid, peer: &Peer) -> Option<PeerRecoveryStep> {
+        if !self.matches(owner, &peer.bssid, peer.frequency) {
+            *self = Self::default();
+            return None;
+        }
+        let step = match (self.steps_taken, self.misses) {
+            (0, 2..) => PeerRecoveryStep::Flush,
+            (1, 3..) => PeerRecoveryStep::Recreate,
+            (2, 4..) => PeerRecoveryStep::Managed,
+            _ => return None,
+        };
+        self.steps_taken += 1;
+        Some(step)
+    }
+}
+
+fn wifi_error_code(error: &crate::app::Error) -> &'static str {
+    if error.is::<PeerNotFound>() {
+        "peer-not-found"
+    } else {
+        error
+            .downcast_ref::<GoJoinFailure>()
+            .map_or("wifi-direct-failed", |failure| failure.code)
+    }
 }
 
 #[derive(Debug)]
@@ -135,6 +218,8 @@ struct Registration {
     iface: String,
     ssid: String,
     native: bool,
+    #[serde(default)]
+    managed_fallback_active: bool,
     go_address: Option<String>,
     managed_bssid: Option<String>,
     previous_uuid: Option<String>,
@@ -167,8 +252,12 @@ impl Registration {
         Ok(())
     }
 
+    fn use_native(&self) -> bool {
+        self.native && !self.managed_fallback_active
+    }
+
     fn device_iface(&self) -> String {
-        if self.native {
+        if self.use_native() {
             format!("p2p-dev-{}", self.iface)
         } else {
             self.iface.clone()
@@ -318,6 +407,7 @@ impl Wifi<'_> {
             iface,
             ssid: profile.ssid.clone(),
             native,
+            managed_fallback_active: false,
             go_address: discovery.as_ref().map(|peer| peer.address.clone()),
             managed_bssid: None,
             previous_uuid: None,
@@ -362,10 +452,7 @@ impl Wifi<'_> {
                 status.connection.set_link(CheckState::Failed);
             }
             status.last_error = error.to_string();
-            status.last_error_code = error
-                .downcast_ref::<GoJoinFailure>()
-                .map_or("wifi-direct-failed", |failure| failure.code)
-                .into();
+            status.last_error_code = wifi_error_code(&error).into();
             status.mode = RECOVERING.into();
             state::publish(self.paths, &mut status)?;
             if previous.mode != status.mode || previous.last_error_code != status.last_error_code {
@@ -405,10 +492,13 @@ impl Wifi<'_> {
             state::publish(self.paths, status)?;
         }
         let result = async {
+            if current.is_none() && registration.managed_fallback_active {
+                self.clear_managed_fallback(&nm, &mut registration).await?;
+            }
             let active_iface = match current {
                 Some(ref iface) => iface.clone(),
-                None if registration.native => {
-                    self.join_native(&nm, &registration, profile, &options, peer)
+                None if registration.use_native() => {
+                    self.join_native(&nm, &mut registration, profile, &mut options, peer)
                         .await?
                 }
                 None => {
@@ -437,18 +527,19 @@ impl Wifi<'_> {
                 status.connection.set_link(CheckState::Failed);
             }
             status.last_error = error.to_string();
-            status.last_error_code = error
-                .downcast_ref::<GoJoinFailure>()
-                .map_or("wifi-direct-failed", |failure| failure.code)
-                .into();
+            status.last_error_code = wifi_error_code(error).into();
             status.mode = RECOVERING.into();
             let published = state::publish(self.paths, status);
             if current.is_none()
-                || !registration.native
+                || !registration.use_native()
                 || !options.background
                 || options.recycle_native_link
             {
-                self.deactivate(&nm, &registration, false).await?;
+                if registration.managed_fallback_active {
+                    self.clear_managed_fallback(&nm, &mut registration).await?;
+                } else {
+                    self.deactivate(&nm, &registration, false).await?;
+                }
             }
             published?;
         }
@@ -458,9 +549,9 @@ impl Wifi<'_> {
     async fn join_native(
         &self,
         nm: &NetworkManager,
-        registration: &Registration,
+        registration: &mut Registration,
         profile: &ConnectionProfile,
-        options: &JoinOptions<'_>,
+        options: &mut JoinOptions<'_>,
         discovered: Option<Peer>,
     ) -> Result<String> {
         let name = registration.device_iface();
@@ -470,11 +561,12 @@ impl Wifi<'_> {
                 "Wi-Fi Direct link unavailable: radio or P2P device is disabled",
             ));
         }
+        let owner = registration.owner()?;
         let expected = registration
             .go_address
             .as_deref()
             .ok_or_else(|| problem("missing registered group owner"))?;
-        let peer = match discovered {
+        let mut peer = match discovered {
             Some(peer) => peer,
             None => {
                 supplicant::discover(
@@ -487,6 +579,56 @@ impl Wifi<'_> {
                 .await?
             }
         };
+        if nm.active_uuid(&device).await?.is_none() && !options.cancel.is_cancelled() {
+            let step = options
+                .peer_recovery
+                .as_mut()
+                .and_then(|recovery| recovery.next_step(owner, &peer));
+            match step {
+                Some(PeerRecoveryStep::Flush) => {
+                    eprintln!("Wi-Fi Direct peer recovery: flush and rediscover");
+                    peer = supplicant::rediscover(
+                        nm.bus(),
+                        &registration.iface,
+                        &profile.ssid,
+                        expected,
+                        options.cancel,
+                    )
+                    .await?;
+                }
+                Some(PeerRecoveryStep::Recreate) => {
+                    eprintln!(
+                        "Wi-Fi Direct peer recovery: recreate the owned NetworkManager profile"
+                    );
+                    phase(
+                        nm.delete_owned(owner),
+                        Duration::from_secs(5),
+                        options.cancel,
+                        "Wi-Fi Direct profile removal timed out",
+                    )
+                    .await?;
+                }
+                Some(PeerRecoveryStep::Managed) if managed_fallback_enabled() => {
+                    eprintln!("Wi-Fi Direct peer recovery: try configured managed Wi-Fi fallback");
+                    phase(
+                        nm.delete_owned(owner),
+                        Duration::from_secs(5),
+                        options.cancel,
+                        "Wi-Fi Direct profile removal timed out",
+                    )
+                    .await?;
+                    registration.managed_fallback_active = true;
+                    registration.save(self.paths)?;
+                    return self
+                        .join_managed(nm, registration, profile, options, Some(peer))
+                        .await;
+                }
+                Some(PeerRecoveryStep::Managed) => {
+                    eprintln!("Wi-Fi Direct peer recovery: managed fallback is disabled");
+                }
+                None => {}
+            }
+        }
         let first_frequency = peer.frequency;
         if let Some(iface) = self
             .join_native_attempt(nm, registration, profile, options, &device, peer)
@@ -580,24 +722,53 @@ impl Wifi<'_> {
             if options.cancel.is_cancelled() {
                 return Err(problem("Wi-Fi join cancelled"));
             }
+            let mut states = nm.device_changes(device).await?;
             if current.is_none() {
                 nm.activate_native(&nm_profile, device).await.map_err(|error| {
                     problem(format!("Wi-Fi Direct setup/WPS: NetworkManager could not start activation ({error})"))
                 })?;
             }
+            const NM_DEVICE_STATE_REASON_PEER_NOT_FOUND: u32 = 67;
+            let missing = || Box::new(PeerNotFound {
+                owner,
+                beacon: (peer.bssid.clone(), peer.frequency),
+            }) as crate::app::Error;
             let configuring = async {
                 loop {
-                    if nm.device_state(device).await? == 50 && nm.active_uuid(device).await? == Some(owner) {
-                        return Ok(None);
+                    match nm.device_state(device).await? {
+                        50 if nm.active_uuid(device).await? == Some(owner) => return Ok(None),
+                        100 => {
+                            if let Ok(iface) = verify_link(nm, registration, profile).await {
+                                return Ok(Some(iface));
+                            }
+                        }
+                        _ => {}
                     }
-                    if let Ok(iface) = verify_link(nm, registration, profile).await {
-                        return Ok(Some(iface));
+                    let Some(signal) = states.next().await else {
+                        return Err(problem("NetworkManager stopped reporting Wi-Fi Direct state"));
+                    };
+                    if signal.body().deserialize::<(u32, u32, u32)>()
+                        .is_ok_and(|(state, _, reason)| {
+                            state == 120 && reason == NM_DEVICE_STATE_REASON_PEER_NOT_FOUND
+                        }) {
+                        return Err(missing());
                     }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             };
-            if let Some(iface) = phase(configuring, options.timeout, options.cancel, "Wi-Fi Direct setup/WPS: NetworkManager did not reach configuring state").await? {
-                return Ok(Some(iface));
+            match phase(configuring, options.timeout, options.cancel,
+                "Wi-Fi Direct setup/WPS: NetworkManager did not reach configuring state").await {
+                Ok(Some(iface)) => return Ok(Some(iface)),
+                Ok(None) => {}
+                Err(error) => {
+                    if !options.cancel.is_cancelled()
+                        && !error.is::<PeerNotFound>()
+                        && nm.device_state(device).await? == 40
+                        && supplicant::has_peer(nm.bus(), &registration.iface, expected).await == Some(false)
+                    {
+                        return Err(missing());
+                    }
+                    return Err(error);
+                }
             }
             let failures = supplicant::FormationFailures::subscribe(nm.bus(), &registration.iface).await.ok();
             if options.cancel.is_cancelled() {
@@ -733,6 +904,19 @@ impl Wifi<'_> {
         })
     }
 
+    async fn clear_managed_fallback(
+        &self,
+        nm: &NetworkManager,
+        registration: &mut Registration,
+    ) -> Result<()> {
+        self.deactivate(nm, registration, true).await?;
+        nm.delete_owned(registration.owner()?).await?;
+        registration.managed_fallback_active = false;
+        registration.previous_uuid = None;
+        registration.managed_bssid = None;
+        registration.save(self.paths)
+    }
+
     async fn deactivate(
         &self,
         nm: &NetworkManager,
@@ -741,7 +925,7 @@ impl Wifi<'_> {
     ) -> Result<()> {
         let owner = registration.owner()?;
         nm.deactivate_owned(owner).await?;
-        if !registration.native
+        if !registration.use_native()
             && let Some(previous) = registration.previous_uuid.as_deref()
         {
             let device = nm.device(&registration.iface).await?;
@@ -782,10 +966,14 @@ impl Wifi<'_> {
             ..RuntimeState::default()
         };
         let published = state::publish(self.paths, &mut status);
-        if let Some(registration) = registration {
+        if let Some(mut registration) = registration {
             let nm = NetworkManager::connect().await?;
-            self.deactivate(&nm, &registration, true).await?;
-            nm.delete_owned(registration.owner()?).await?;
+            if registration.managed_fallback_active {
+                self.clear_managed_fallback(&nm, &mut registration).await?;
+            } else {
+                self.deactivate(&nm, &registration, true).await?;
+                nm.delete_owned(registration.owner()?).await?;
+            }
         } else if let Some(owner) = phase_a_owner(self.paths)? {
             let nm = NetworkManager::connect().await?;
             nm.deactivate_owned(owner).await?;
@@ -823,6 +1011,10 @@ impl Wifi<'_> {
         state::publish(self.paths, &mut status)?;
         Ok(status)
     }
+}
+
+fn managed_fallback_enabled() -> bool {
+    std::env::var("PDALINK_WIFI_DIRECT_MANAGED_FALLBACK").as_deref() == Ok("1")
 }
 
 async fn phase<T>(
@@ -955,7 +1147,7 @@ async fn verify_link(
         return Err(problem("the registered Wi-Fi network is not active"));
     };
     let native_prefix = format!("p2p-{}-", registration.iface);
-    let intended = if registration.native {
+    let intended = if registration.use_native() {
         registration.go_address.is_some()
             && active.peer == registration.go_address
             && active.ip_iface.starts_with(&native_prefix)
@@ -1024,5 +1216,41 @@ async fn verify_route(profile: &ConnectionProfile, iface: &str) -> Result<()> {
     tokio::select! {
         result = verify => result,
         _ = connection => Err(problem("the kernel route query ended unexpectedly")),
+    }
+}
+
+#[cfg(test)]
+mod peer_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn escalates_once_per_step_for_the_same_visible_group() {
+        let owner = Uuid::new_v4();
+        let mut peer = Peer {
+            address: "02:00:00:00:00:01".into(),
+            bssid: "02:00:00:00:00:02".into(),
+            frequency: 2437,
+        };
+        let failure = PeerNotFound {
+            owner,
+            beacon: (peer.bssid.clone(), peer.frequency),
+        };
+        let mut recovery = PeerRecovery::default();
+        recovery.record_miss(&failure);
+        assert_eq!(recovery.next_step(owner, &peer), None);
+        for step in [
+            PeerRecoveryStep::Flush,
+            PeerRecoveryStep::Recreate,
+            PeerRecoveryStep::Managed,
+        ] {
+            recovery.record_miss(&failure);
+            assert_eq!(recovery.next_step(owner, &peer), Some(step));
+            assert_eq!(recovery.next_step(owner, &peer), None);
+        }
+        recovery.record_miss(&failure);
+        assert_eq!(recovery.next_step(owner, &peer), None);
+        peer.frequency = 2412;
+        assert_eq!(recovery.next_step(owner, &peer), None);
+        assert_eq!(recovery.misses, 0);
     }
 }

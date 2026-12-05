@@ -113,6 +113,20 @@ impl<'a> Discovery<'a> {
         }
     }
 
+    async fn wait_for_peer(&mut self, address: &str) {
+        let suffix = format!("/Peers/{}", address.replace(':', ""));
+        while let Some(signal) = self.peers.next().await {
+            if signal
+                .body()
+                .deserialize::<OwnedObjectPath>()
+                .is_ok_and(|path| path.as_str().ends_with(&suffix))
+            {
+                return;
+            }
+        }
+        pending().await
+    }
+
     async fn current_beacon(
         &self,
         ssid: &str,
@@ -147,22 +161,80 @@ pub async fn discover(
     address: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<Peer> {
+    discover_with_find(bus, iface, ssid, address, cancel, false).await
+}
+
+pub async fn rediscover(
+    bus: &Connection,
+    iface: &str,
+    ssid: &str,
+    address: &str,
+    cancel: &CancellationToken,
+) -> Result<Peer> {
+    discover_with_find(bus, iface, ssid, Some(address), cancel, true).await
+}
+
+pub async fn has_peer(bus: &Connection, iface: &str, address: &str) -> Option<bool> {
+    let suffix = format!("/Peers/{}", address.replace(':', ""));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let manager = Proxy::new(bus, NAME, PATH, NAME).await?;
+        let path: OwnedObjectPath = manager.call("GetInterface", &(iface,)).await?;
+        let device = Proxy::new(bus, NAME, path, P2P_DEVICE).await?;
+        let peers: Vec<OwnedObjectPath> = device.get_property("Peers").await?;
+        Ok::<_, zbus::Error>(peers.iter().any(|path| path.as_str().ends_with(&suffix)))
+    })
+    .await
+    .ok()?
+    .ok()
+}
+
+async fn discover_with_find(
+    bus: &Connection,
+    iface: &str,
+    ssid: &str,
+    address: Option<&str>,
+    cancel: &CancellationToken,
+    flush: bool,
+) -> Result<Peer> {
     let mut scan = tokio::select! {
         () = cancel.cancelled() => return Err(problem("Wi-Fi join cancelled")),
         result = Discovery::subscribe(bus, iface) => result.map_err(|e| {
             problem(format!("Wi-Fi Direct discovery could not access wpa_supplicant D-Bus ({e})"))
         })?,
     };
+    if flush {
+        let reset = async {
+            scan.device.call::<_, _, ()>("StopFind", &()).await?;
+            scan.device.call::<_, _, ()>("Flush", &()).await
+        };
+        let result = tokio::select! {
+            () = cancel.cancelled() => return Err(problem("Wi-Fi join cancelled")),
+            result = tokio::time::timeout(Duration::from_secs(3), reset) => result,
+        };
+        if !matches!(result, Ok(Ok(()))) {
+            eprintln!("Wi-Fi Direct peer recovery: P2P Flush unavailable; starting a fresh Find");
+        }
+        // Frames cached before the flush do not count as a fresh observation.
+        scan.started = Instant::now();
+    }
     let options = HashMap::from([
         ("Timeout", Value::from(DISCOVERY_TIMEOUT.as_secs() as i32)),
         ("DiscoveryType", Value::from("progressive")),
     ]);
     let outcome = async {
-        scan.device.call::<_, _, ()>("Find", &(options,)).await?;
-        tokio::time::timeout(
-            DISCOVERY_TIMEOUT,
-            scan.wait(ssid, address, None, MAX_BEACON_AGE),
-        )
+        tokio::time::timeout(DISCOVERY_TIMEOUT, async {
+            scan.device.call::<_, _, ()>("Find", &(options,)).await?;
+            if flush && let Some(address) = address {
+                scan.wait_for_peer(address).await;
+                if let Some(peer) = scan
+                    .current_beacon(ssid, Some(address), MAX_BEACON_AGE)
+                    .await?
+                {
+                    return Ok(peer);
+                }
+            }
+            scan.wait(ssid, address, None, MAX_BEACON_AGE).await
+        })
         .await?
     };
     let result = tokio::select! {
@@ -170,7 +242,11 @@ pub async fn discover(
         result = outcome => result,
     };
     // Clean up a Find even if cancellation raced with the D-Bus method reply.
-    let _ = scan.device.call::<_, _, ()>("StopFind", &()).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        scan.device.call::<_, _, ()>("StopFind", &()),
+    )
+    .await;
     if !result
         .as_ref()
         .is_err_and(|error| error.is::<tokio::time::error::Elapsed>())
@@ -189,11 +265,10 @@ pub async fn discover(
     ]);
     scan.started = Instant::now();
     let outcome = async {
-        scan.interface.call::<_, _, ()>("Scan", &(options,)).await?;
-        tokio::time::timeout(
-            PASSIVE_SCAN_TIMEOUT,
-            scan.wait(ssid, address, None, PASSIVE_SCAN_TIMEOUT),
-        )
+        tokio::time::timeout(PASSIVE_SCAN_TIMEOUT, async {
+            scan.interface.call::<_, _, ()>("Scan", &(options,)).await?;
+            scan.wait(ssid, address, None, PASSIVE_SCAN_TIMEOUT).await
+        })
         .await
         .unwrap_or_else(|_| {
             Err(problem(

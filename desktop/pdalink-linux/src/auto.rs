@@ -9,8 +9,8 @@ use crate::{
     app::Result,
     state::PROXY_READY,
     wifi::{
-        DEFAULT_TIMEOUT, GoJoinFailure, JoinOptions, RegisteredPeer, Wifi, load_profile,
-        wait_for_registered_peer,
+        DEFAULT_TIMEOUT, GoJoinFailure, JoinOptions, PeerNotFound, PeerRecovery, RegisteredPeer,
+        Wifi, load_profile, wait_for_registered_peer,
     },
 };
 
@@ -97,6 +97,7 @@ pub async fn supervise(
     let mut pac_failures = 0u32;
     let mut failed_go = None;
     let mut discovered = None;
+    let mut peer_recovery = PeerRecovery::default();
     let mut next_probe = Instant::now();
     while !daemon.is_cancelled() {
         let requested = enabled(paths)?;
@@ -112,6 +113,7 @@ pub async fn supervise(
             pac_failures = 0;
             failed_go = None;
             discovered = None;
+            peer_recovery = PeerRecovery::default();
             next_probe = Instant::now();
             tokio::select! {
                 () = daemon.cancelled() => break,
@@ -152,6 +154,7 @@ pub async fn supervise(
                     background: true,
                     recycle_native_link,
                     discovered: peer_hint,
+                    peer_recovery: Some(&mut peer_recovery),
                 },
             )
             .await?;
@@ -166,16 +169,19 @@ pub async fn supervise(
             }
             cancel.cancel();
         };
-        tokio::pin!(operation);
-        let result = tokio::select! {
-            result = &mut operation => result,
-            () = watch => operation.await,
+        let result = {
+            tokio::pin!(operation);
+            tokio::select! {
+                result = &mut operation => result,
+                () = watch => operation.await,
+            }
         };
         if cancel.is_cancelled() || !enabled(paths)? {
             continue;
         }
         match result {
             Ok(probed) => {
+                peer_recovery = PeerRecovery::default();
                 failures = 0;
                 pac_failures = 0;
                 failed_go = None;
@@ -205,6 +211,12 @@ pub async fn supervise(
                     pac_failures = 0;
                 }
                 failures = failures.saturating_add(1);
+                let missing_peer = error.downcast_ref::<PeerNotFound>();
+                if let Some(error) = missing_peer {
+                    peer_recovery.record_miss(error);
+                } else if link_ready {
+                    peer_recovery = PeerRecovery::default();
+                }
                 let go_failure = error.downcast_ref::<GoJoinFailure>();
                 let skip_frequency = go_failure
                     .filter(|go| {
@@ -214,6 +226,15 @@ pub async fn supervise(
                 failed_go = go_failure.map(|go| go.frequency);
                 let delay = if skip_frequency.is_some() {
                     Duration::from_secs(120)
+                } else if missing_peer.is_some() {
+                    Duration::from_secs(
+                        15.max(
+                            RetryPolicy::AutoConnect
+                                .next_delay(failures)
+                                .expect("automatic retries are unbounded")
+                                .as_secs(),
+                        ),
+                    )
                 } else if failed_go.is_some() {
                     // Give a usable channel one quick retry after a transient association loss.
                     Duration::from_secs(5)
@@ -232,7 +253,7 @@ pub async fn supervise(
                     daemon,
                     wake,
                     delay,
-                    !link_ready,
+                    !link_ready && missing_peer.is_none(),
                     skip_frequency,
                 )
                 .await?;
