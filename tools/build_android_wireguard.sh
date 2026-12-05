@@ -31,6 +31,11 @@ if ! command -v cargo >/dev/null; then
   exit 127
 fi
 
+perf_flags=()
+if [[ ${PDALINK_WG_PERF:-0} == 1 ]]; then
+  perf_flags=(--features test-peer)
+fi
+
 read -r -a abis <<< "${PDALINK_WIREGUARD_ABIS:-arm64-v8a armeabi-v7a x86_64 x86}"
 for abi in "${abis[@]}"; do
   case "$abi" in
@@ -44,7 +49,7 @@ for abi in "${abis[@]}"; do
   linker="$toolchain/${clang}23-clang$suffix"
   env "CC_$target_env=$linker" "AR_$target_env=$ar" \
     "CARGO_TARGET_${target_env^^}_LINKER=$linker" \
-    cargo build --release --locked --manifest-path "$CRATE/Cargo.toml" --target "$target"
+    cargo build --release --locked --manifest-path "$CRATE/Cargo.toml" --target "$target" "${perf_flags[@]}"
   mkdir -p "$OUT_DIR/$abi"
   cp "$CARGO_TARGET_DIR/$target/release/libpdalink_wireguard.so" "$OUT_DIR/$abi/"
 done

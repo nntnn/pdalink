@@ -4,6 +4,7 @@ plugins {
 
 def wireGuardLibraries = layout.buildDirectory.dir("generated/wireguardJni")
 def wireGuardCrate = rootProject.file("wireguard")
+def wireGuardPerf = providers.gradleProperty("pdalinkWireGuardPerf").map { it == "true" }.orElse(false)
 def wireGuardBuildScript = rootProject.file("../tools/build_android_wireguard.sh")
 
 android {
@@ -27,6 +28,10 @@ android {
     sourceSets {
         main.java.srcDir "../shared/src/main/java"
         main.jniLibs.srcDir wireGuardLibraries
+        if (wireGuardPerf.get()) {
+            debug.java.srcDir "src/wgPerf/java"
+            debug.manifest.srcFile "src/wgPerf/AndroidManifest.xml"
+        }
     }
 }
 
@@ -34,10 +39,12 @@ def buildWireGuard = tasks.register("buildWireGuard", Exec) {
     inputs.files(fileTree(wireGuardCrate) {
         include "Cargo.toml", "Cargo.lock", "src/**/*.rs"
     }, wireGuardBuildScript)
+    inputs.property("wireGuardPerf", wireGuardPerf)
     inputs.property("abis", providers.environmentVariable("PDALINK_WIREGUARD_ABIS").orElse(""))
     outputs.dir(wireGuardLibraries)
     doFirst {
         delete(wireGuardLibraries.get().asFile)
+        environment "PDALINK_WG_PERF", wireGuardPerf.get() ? "1" : "0"
         environment "ANDROID_NDK_HOME", System.getenv("ANDROID_NDK_HOME") ?: android.ndkDirectory.absolutePath
         commandLine "bash", wireGuardBuildScript, wireGuardLibraries.get().asFile
     }

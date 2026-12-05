@@ -18,6 +18,10 @@ final class WireGuardNative {
     static native byte[] publicKey(byte[] privateKey);
     static native long start(String bindIpv4, byte[] privateKey);
     static native boolean setPeer(long server, byte[] publicKey, int addressSuffix);
+    // Implemented only by the opt-in WireGuard performance build.
+    static native boolean addTestPeer(long server, byte[] publicKey, int addressSuffix, long ttlMs);
+    static native boolean removeTestPeer(long server, int addressSuffix);
+
     static native void removePeer(long server, int addressSuffix);
     static native long[] peerStats(long server, int addressSuffix);
     static native void stop(long server);

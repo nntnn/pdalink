@@ -497,6 +497,7 @@ dependencies = [
  "boringtun",
  "getrandom 0.4.3",
  "jni",
+ "libc",
  "smoltcp",
  "socket2",
  "tokio",

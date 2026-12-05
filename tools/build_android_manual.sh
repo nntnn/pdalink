@@ -70,6 +70,23 @@ rm -rf "$OUT_DIR"
 mkdir -p "$GEN_DIR" "$CLASS_DIR" "$DEX_DIR"
 ANDROID_HOME="$SDK_DIR" "$ROOT/tools/build_android_wireguard.sh" "$NATIVE_DIR/lib"
 
+MANIFEST="$ROOT/android/app/src/main/AndroidManifest.xml"
+APP_SOURCES=("$ROOT/android/app/src/main/java")
+if [[ ${PDALINK_WG_PERF:-0} == 1 ]]; then
+  APP_SOURCES+=("$ROOT/android/app/src/wgPerf/java")
+  python3 - "$MANIFEST" "$ROOT/android/app/src/wgPerf/AndroidManifest.xml" "$OUT_DIR/AndroidManifest.xml" <<'PYTHON'
+import sys
+import xml.etree.ElementTree as xml
+
+xml.register_namespace("android", "http://schemas.android.com/apk/res/android")
+main = xml.parse(sys.argv[1])
+overlay = xml.parse(sys.argv[2])
+main.getroot().find("application").extend(overlay.getroot().find("application"))
+main.write(sys.argv[3], encoding="utf-8", xml_declaration=True)
+PYTHON
+  MANIFEST="$OUT_DIR/AndroidManifest.xml"
+fi
+
 LINK_INPUTS=()
 if [[ -d "$RES_DIR" ]]; then
   "$BUILD_TOOLS/aapt2" compile --dir "$RES_DIR" -o "$RES_FLAT"
@@ -79,7 +96,7 @@ fi
 "$BUILD_TOOLS/aapt2" link \
   -o "$OUT_DIR/app-unsigned.apk" \
   -I "$ANDROID_JAR" \
-  --manifest "$ROOT/android/app/src/main/AndroidManifest.xml" \
+  --manifest "$MANIFEST" \
   --java "$GEN_DIR" \
   --min-sdk-version 23 \
   --target-sdk-version 35 \
@@ -89,7 +106,7 @@ fi
   "${LINK_INPUTS[@]}"
 
 mapfile -t JAVA_SOURCES < <(find \
-  "$ROOT/android/app/src/main/java" \
+  "${APP_SOURCES[@]}" \
   "$ROOT/android/shared/src/main/java" \
   "$GEN_DIR" \
   -name '*.java' -print)

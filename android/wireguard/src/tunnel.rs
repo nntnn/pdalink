@@ -259,19 +259,69 @@ pub async fn run(
     mut commands: mpsc::Receiver<Command>,
 ) {
     let mut peers = Peers::new(private_key);
+    #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
+    let mut test_peer: Option<crate::test_peer::TestPeer> = None;
     let notify = relay.notifier();
     let mut tick = interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut ciphertext = [0u8; MAX_DATAGRAM + 1];
+    #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
+    macro_rules! expire_test_peer {
+        () => {
+            if test_peer.as_ref().is_some_and(|peer| peer.expired()) {
+                let peer = test_peer.take().unwrap();
+                peers.peers.remove(&peer.suffix);
+                relay.remove_peer(peer.suffix);
+            }
+        };
+    }
     loop {
         let next_poll = relay.next_poll();
         tokio::select! {
-            command = commands.recv() => match command {
-                Some(Command::SetPeer(suffix, key, reply)) => { let _ = reply.send(peers.set_peer(suffix, key, &mut relay)); }
+            command = commands.recv() => {
+                #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
+                expire_test_peer!();
+                match command {
+                Some(Command::SetPeer(suffix, key, reply)) => {
+                    #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
+                    if test_peer.as_ref().is_some_and(|peer| peer.suffix == suffix) {
+                        let _ = reply.send(false);
+                        continue;
+                    }
+                    let _ = reply.send(peers.set_peer(suffix, key, &mut relay));
+                }
                 Some(Command::RemovePeer(suffix, reply)) => {
+                    #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
+                    if test_peer.as_ref().is_some_and(|peer| peer.suffix == suffix) {
+                        let _ = reply.send(());
+                        continue;
+                    }
                     peers.peers.remove(&suffix);
                     relay.remove_peer(suffix);
                     let _ = reply.send(());
+                }
+                #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
+                Some(Command::AddTestPeer(suffix, key, ttl, reply)) => {
+                    let accepted = test_peer.is_none() && !peers.peers.contains_key(&suffix)
+                        && crate::test_peer::TestPeer::new(suffix, ttl).is_some_and(|lease| {
+                            if peers.set_peer(suffix, key, &mut relay) {
+                                test_peer = Some(lease);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    let _ = reply.send(accepted);
+                }
+                #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
+                Some(Command::RemoveTestPeer(suffix, reply)) => {
+                    let owned = test_peer.as_ref().is_some_and(|peer| peer.suffix == suffix);
+                    if owned {
+                        test_peer = None;
+                        peers.peers.remove(&suffix);
+                        relay.remove_peer(suffix);
+                    }
+                    let _ = reply.send(owned);
                 }
                 Some(Command::Stats(suffix, reply)) => {
                     let stats = peers.peers.get(&suffix).map_or_else(PeerStats::default, |peer| peer.stats);
@@ -280,10 +330,13 @@ pub async fn run(
                 #[cfg(test)]
                 Some(Command::UdpFlows(reply)) => { let _ = reply.send(relay.udp_flows()); }
                 Some(Command::Stop) | None => break,
+                }
             },
             datagram = socket.recv_from(&mut ciphertext) => {
                 match datagram {
                     Ok((size, source)) => {
+                        #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
+                        expire_test_peer!();
                         peers.ingress(&send, &mut relay, source, &ciphertext[..size]);
                         for _ in 1..MAX_RX_BATCH {
                             let Ok((size, source)) = socket.try_recv_from(&mut ciphertext) else { break };
@@ -295,9 +348,15 @@ pub async fn run(
             }
             Some(event) = relay.udp_event() => relay.accept_udp_event(event),
             _ = notify.notified() => {}
-            _ = tick.tick() => peers.tick(&send),
+            _ = tick.tick() => {
+                #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
+                expire_test_peer!();
+                peers.tick(&send)
+            },
             _ = tokio::time::sleep_until(Instant::now() + next_poll) => {}
         }
+        #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
+        expire_test_peer!();
         relay.drive();
         while let Some(packet) = relay.take_packet() {
             peers.egress(&send, &packet);

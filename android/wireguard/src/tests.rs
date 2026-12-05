@@ -485,3 +485,40 @@ fn reference_client_parallel_dns_requests_wait_for_workers() {
     }
     assert!(answers.into_iter().all(|answered| answered));
 }
+
+#[test]
+fn test_peer_lease_isolated_from_regular_peers() {
+    let server_key = private_key();
+    let server_public = PublicKey::from(&server_key);
+    let (server, address) =
+        Server::start("127.0.0.1:0".parse().unwrap(), server_key, Arc::new(|_| None)).unwrap();
+    let regular_key = private_key();
+    let regular_public = *PublicKey::from(&regular_key).as_bytes();
+    let temporary_key = private_key();
+    let temporary_public = *PublicKey::from(&temporary_key).as_bytes();
+    let regular = 3;
+
+    assert!(server.set_peer(regular, regular_public));
+    assert!(!server.add_test_peer(regular, temporary_public, TIMEOUT));
+    assert!(!server.add_test_peer(CLIENT, regular_public, TIMEOUT));
+    assert!(!server.add_test_peer(CLIENT, temporary_public, Duration::ZERO));
+    assert!(!server.add_test_peer(CLIENT, temporary_public, Duration::from_secs(7201)));
+    assert!(server.add_test_peer(CLIENT, temporary_public, TIMEOUT));
+    assert!(!server.add_test_peer(4, *PublicKey::from(&private_key()).as_bytes(), TIMEOUT));
+    assert!(!server.remove_test_peer(regular));
+    assert!(!server.set_peer(CLIENT, regular_public));
+    server.remove_peer(CLIENT); // The regular removal path cannot tear down the lease.
+    Client::new(address, server_public, temporary_key).handshake();
+    assert!(server.peer_stats(CLIENT).handshake_millis > 0);
+    assert!(server.remove_test_peer(CLIENT));
+    assert_eq!(server.peer_stats(CLIENT).handshake_millis, 0);
+
+    // A different lease can occupy the slot; removal by the previous suffix cannot reach it.
+    assert!(server.add_test_peer(4, temporary_public, Duration::from_millis(120)));
+    assert!(!server.remove_test_peer(CLIENT));
+    thread::sleep(Duration::from_millis(180));
+    assert!(!server.remove_test_peer(4));
+    assert!(server.add_test_peer(CLIENT, temporary_public, TIMEOUT));
+    assert!(server.set_peer(regular, regular_public));
+    assert!(!server.set_peer(4, regular_public)); // The regular peer is still registered.
+}

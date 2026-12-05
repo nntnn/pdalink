@@ -5,6 +5,9 @@ mod packet;
 mod relay;
 mod tunnel;
 
+#[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
+mod test_peer;
+
 #[cfg(test)]
 mod tests;
 
@@ -35,6 +38,10 @@ pub struct PeerStats {
 enum Command {
     SetPeer(u8, [u8; 32], mpsc::SyncSender<bool>),
     RemovePeer(u8, mpsc::SyncSender<()>),
+    #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
+    AddTestPeer(u8, [u8; 32], Duration, mpsc::SyncSender<bool>),
+    #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
+    RemoveTestPeer(u8, mpsc::SyncSender<bool>),
     Stats(u8, mpsc::SyncSender<PeerStats>),
     #[cfg(test)]
     UdpFlows(mpsc::SyncSender<usize>),
@@ -102,6 +109,18 @@ impl Server {
 
     pub fn remove_peer(&self, suffix: u8) {
         self.call(|reply| Command::RemovePeer(suffix, reply));
+    }
+
+    #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
+    fn add_test_peer(&self, suffix: u8, key: [u8; 32], ttl: Duration) -> bool {
+        self.call(|reply| Command::AddTestPeer(suffix, key, ttl, reply))
+            .unwrap_or(false)
+    }
+
+    #[cfg(any(test, all(target_os = "android", feature = "test-peer")))]
+    fn remove_test_peer(&self, suffix: u8) -> bool {
+        self.call(|reply| Command::RemoveTestPeer(suffix, reply))
+            .unwrap_or(false)
     }
 
     pub fn peer_stats(&self, suffix: u8) -> PeerStats {

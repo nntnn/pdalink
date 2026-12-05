@@ -8,6 +8,9 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+test-peer = ["dep:libc"]
+
 [dependencies]
 boringtun = "0.7.1"
 getrandom = "0.4"
@@ -18,3 +21,4 @@ zeroize = "1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21.1"
+libc = { version = "0.2", optional = true }

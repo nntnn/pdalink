@@ -139,6 +139,50 @@ extern "system" fn Java_dev_pdalink_prototype_WireGuardNative_removePeer(
     }
 }
 
+#[cfg(feature = "test-peer")]
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_pdalink_prototype_WireGuardNative_addTestPeer(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    key: JByteArray<'_>,
+    suffix: jint,
+    ttl_millis: jlong,
+) -> jboolean {
+    let (Some(running), Ok(suffix), Ok(bytes), Ok(ttl)) = (
+        server(handle),
+        u8::try_from(suffix),
+        env.convert_byte_array(key),
+        u64::try_from(ttl_millis),
+    ) else {
+        return JNI_FALSE;
+    };
+    if bytes.try_into().is_ok_and(|key| {
+        running.add_test_peer(suffix, key, std::time::Duration::from_millis(ttl))
+    }) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[cfg(feature = "test-peer")]
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_pdalink_prototype_WireGuardNative_removeTestPeer(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    suffix: jint,
+) -> jboolean {
+    if let (Some(running), Ok(suffix)) = (server(handle), u8::try_from(suffix))
+        && running.remove_test_peer(suffix)
+    {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn Java_dev_pdalink_prototype_WireGuardNative_peerStats(
     env: JNIEnv<'_>,

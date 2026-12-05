@@ -91,6 +91,9 @@ final class WireGuardServer {
     private long lastSave;
     private boolean statsDirty;
     private ScheduledFuture<?> task;
+    private String testPeerId;
+    private int testPeerSuffix;
+    private long testPeerDeadline;
 
     private WireGuardServer(Context context) {
         this.context = context;
@@ -227,6 +230,7 @@ final class WireGuardServer {
     }
 
     private void stop() {
+        clearTestPeer();
         if (task != null) {
             task.cancel(false);
             task = null;
@@ -248,7 +252,7 @@ final class WireGuardServer {
     void addPeer(String name, Result<Boolean> result) {
         worker.execute(() -> {
             boolean added = false;
-            if (handle != 0 && store.peers.size() < WireGuardStore.MAX_PEERS) {
+            if (handle != 0 && peerSlotsUsed() < WireGuardStore.MAX_PEERS) {
                 try {
                     WireGuardStore.Peer peer = store.newPeer(name, availableAddress());
                     if (WireGuardNative.setPeer(handle, peer.publicKey, peer.suffix)) {
@@ -271,6 +275,74 @@ final class WireGuardServer {
             boolean success = added;
             main.post(() -> result.complete(success));
         });
+    }
+
+    // The performance receiver is the only caller. State is confined to the listener worker
+    // and never passed to WireGuardStore, peer exports, or UI snapshots.
+    void addTestPeer(String id, byte[] publicKey, long ttlMs, Result<String[]> result) {
+        worker.execute(() -> {
+            expireTestPeer();
+            String[] registration = null;
+            if (handle != 0 && snapshot.status == Status.READY && testPeerId == null
+                    && peerSlotsUsed() < WireGuardStore.MAX_PEERS) {
+                int suffix = availableAddress();
+                long deadline = SystemClock.elapsedRealtime() + ttlMs;
+                try {
+                    if (WireGuardNative.addTestPeer(handle, publicKey, suffix, ttlMs)) {
+                        testPeerId = id;
+                        testPeerSuffix = suffix;
+                        testPeerDeadline = deadline;
+                        registration = new String[] {serverPublicKey, endpoint + ":" + PORT,
+                                ipv4(suffix) + "/32",
+                                "fd66:7064:616c:696e::" + Integer.toHexString(suffix) + "/128"};
+                    }
+                } catch (RuntimeException | LinkageError ignored) {
+                    // No key material enters error output.
+                }
+            }
+            String[] reply = registration;
+            main.post(() -> result.complete(reply));
+        });
+    }
+
+    void removeTestPeer(String id, Result<Boolean> result) {
+        worker.execute(() -> {
+            expireTestPeer();
+            boolean removed = testPeerId == null;
+            if (id.equals(testPeerId)) {
+                try {
+                    WireGuardNative.removeTestPeer(handle, testPeerSuffix);
+                    clearTestPeer();
+                    removed = true;
+                } catch (RuntimeException | LinkageError ignored) {
+                    // Keep the reservation until native expiry or listener shutdown.
+                }
+            }
+            boolean reply = removed;
+            main.post(() -> result.complete(reply));
+        });
+    }
+
+    private void expireTestPeer() {
+        if (testPeerId != null && SystemClock.elapsedRealtime() >= testPeerDeadline) {
+            try {
+                WireGuardNative.removeTestPeer(handle, testPeerSuffix);
+                clearTestPeer();
+            } catch (RuntimeException | LinkageError ignored) {
+                // Keep the suffix reserved until the listener resets.
+            }
+        }
+    }
+
+    private void clearTestPeer() {
+        testPeerId = null;
+        testPeerSuffix = 0;
+        testPeerDeadline = 0;
+    }
+
+    private int peerSlotsUsed() {
+        expireTestPeer();
+        return store.peers.size() + (testPeerId == null ? 0 : 1);
     }
 
     void revokePeer(String id, Result<Boolean> result) {
@@ -361,6 +433,7 @@ final class WireGuardServer {
 
     private int availableAddress() {
         boolean[] used = new boolean[256];
+        used[testPeerSuffix] = true;
         for (WireGuardStore.Peer peer : store.peers) {
             used[peer.suffix] = true;
         }
