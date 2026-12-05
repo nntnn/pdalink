@@ -736,14 +736,7 @@ public class MainActivity extends Activity {
     }
 
     private UsbAccessory firstProductUsbAccessory() {
-        if (usbManager == null) {
-            return null;
-        }
-        UsbAccessory[] accessories = usbManager.getAccessoryList();
-        if (accessories == null || accessories.length == 0) {
-            return null;
-        }
-        return accessories[0];
+        return ProductUsbBridge.accessory(usbManager);
     }
 
     private void handleProductUsbIntent(Intent intent) {
@@ -751,8 +744,8 @@ public class MainActivity extends Activity {
             return;
         }
         UsbAccessory accessory = intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY);
-        if (accessory == null) {
-            appendStatus("Product USB accessory attach intent had no accessory.");
+        if (!ProductUsbBridge.matches(accessory)) {
+            appendStatus("Product USB accessory did not match PdaLink.");
             return;
         }
         appendStatus("Product USB accessory attached: " + accessoryName(accessory));

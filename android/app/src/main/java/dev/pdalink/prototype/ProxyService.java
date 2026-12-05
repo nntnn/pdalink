@@ -12,6 +12,8 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.hardware.usb.UsbAccessory;
+import android.hardware.usb.UsbManager;
 import android.net.MacAddress;
 import android.net.wifi.SoftApConfiguration;
 import android.net.wifi.WifiConfiguration;
@@ -54,6 +56,8 @@ public class ProxyService extends Service {
     private static final int[] USB_PROXY_CANDIDATE_PORTS = new int[]{8000};
     private static final int[] WIFI_PROXY_CANDIDATE_PORTS = new int[]{8001};
     private static final int MAX_BROADCAST_SESSIONS = 64;
+    private static final long PRODUCT_USB_REOPEN_DELAY_MS = 1000L;
+    private static final int PRODUCT_USB_REOPEN_LIMIT = 5;
     private static final int MAX_BROADCAST_RECENT_SESSIONS = 20;
     private static final long WIFI_DIRECT_CLIENT_DROP_RECOVERY_DELAY_MS = 45000L;
     private static final long WIFI_DIRECT_NATIVE_NEGOTIATION_TIMEOUT_MS = 35000L;
@@ -79,6 +83,21 @@ public class ProxyService extends Service {
     private WifiManager.LocalOnlyHotspotReservation localHotspotReservation;
     private Handler mainHandler;
     private ProductUsbBridge productUsbBridge;
+    private boolean productUsbEnabled;
+    private int productUsbGeneration;
+    private int productUsbReopenAttempts;
+    private final Runnable productUsbReopen = this::startProductUsbBridge;
+    private final BroadcastReceiver productUsbDetachReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            UsbAccessory accessory = intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY);
+            if (productUsbEnabled && ProductUsbBridge.matches(accessory)) {
+                closeProductUsbBridge(true);
+                status("Product USB accessory detached");
+                scheduleProductUsbReopen();
+            }
+        }
+    };
     private Mode currentMode = Mode.USB;
     private boolean wifiDirectEnabled;
     private boolean localHotspotEnabled;
@@ -134,6 +153,8 @@ public class ProxyService extends Service {
             currentMode = savedMode;
             wifiDirectEnabled = loadWifiDirectEnabled();
         }
+        productUsbEnabled = currentMode == Mode.PRODUCT_USB;
+        registerProductUsbDetachReceiver();
         localHotspotEnabled = false;
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .edit()
@@ -217,6 +238,7 @@ public class ProxyService extends Service {
             return START_STICKY;
         }
         if (ProxyActions.ACTION_STOP_USB.equals(action)) {
+            productUsbEnabled = false;
             closeUsbProxyServer();
             closeProductUsbBridge(true);
             if (!wifiDirectEnabled && !localHotspotEnabled) {
@@ -259,6 +281,10 @@ public class ProxyService extends Service {
         Mode requestedMode = parseMode(action);
         if (ProxyActions.ACTION_REFRESH.equals(action)) {
             ensureUsbProxyServer();
+            if (productUsbEnabled) {
+                productUsbReopenAttempts = 0;
+                startProductUsbBridge();
+            }
             if (wifiDirectEnabled) {
                 setupWifiP2p();
                 requestGroupInfo();
@@ -293,11 +319,9 @@ public class ProxyService extends Service {
         } else {
             inspectStartupGroupWhenIdle();
         }
-        if (currentMode == Mode.PRODUCT_USB) {
-            productUsbStatus = "permission granted; opening bridge";
+        if (productUsbEnabled) {
+            productUsbReopenAttempts = 0;
             startProductUsbBridge();
-        } else {
-            closeProductUsbBridge(true);
         }
         status("Transports " + modeLabel() + " active");
         updateNotification();
@@ -321,7 +345,8 @@ public class ProxyService extends Service {
         clearWifiReceiver();
         closeWifiProxyServer();
         closeUsbProxyServer();
-        closeProductUsbBridge();
+        unregisterReceiver(productUsbDetachReceiver);
+        closeProductUsbBridge(false);
         productUsbStatus = "not active";
         if (networkSelector != null) {
             networkSelector.close();
@@ -338,7 +363,8 @@ public class ProxyService extends Service {
 
     private void setPrimaryMode(Mode mode) {
         Mode primaryMode = mode == Mode.PRODUCT_USB ? Mode.PRODUCT_USB : Mode.USB;
-        if (currentMode == Mode.PRODUCT_USB && primaryMode != Mode.PRODUCT_USB) {
+        productUsbEnabled = primaryMode == Mode.PRODUCT_USB;
+        if (currentMode == Mode.PRODUCT_USB && !productUsbEnabled) {
             closeProductUsbBridge(true);
         }
         currentMode = primaryMode;
@@ -1204,37 +1230,87 @@ public class ProxyService extends Service {
                 wifiSecurity);
     }
 
+    @android.annotation.SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private void registerProductUsbDetachReceiver() {
+        IntentFilter filter = new IntentFilter(UsbManager.ACTION_USB_ACCESSORY_DETACHED);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(productUsbDetachReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(productUsbDetachReceiver, filter);
+        }
+    }
+
     private void startProductUsbBridge() {
-        closeProductUsbBridge();
+        if (!productUsbEnabled || (productUsbBridge != null && productUsbBridge.isRunning())) {
+            return;
+        }
+        closeProductUsbBridge(false);
         int port = usbProxyPort();
         if (port <= 0) {
             productUsbStatus = "proxy unavailable";
-            status("Product USB bridge waiting for proxy port.");
+            status("Product USB bridge waiting for proxy port");
             return;
         }
-        productUsbBridge = new ProductUsbBridge(this, port, line -> {
-            if (line.startsWith("Product USB host trusted")) {
-                productUsbStatus = "trusted; stream connected";
-            } else if (line.startsWith("Product USB host approval required")) {
-                productUsbStatus = "host approval required";
-            } else if (line.startsWith("Product USB bridge connected")) {
+        int generation = productUsbGeneration;
+        productUsbBridge = new ProductUsbBridge(this, port,
+                line -> mainHandler.post(() -> productUsbBridgeStatus(generation, line)),
+                () -> mainHandler.post(() -> productUsbBridgeEnded(generation)));
+
+        ProductUsbBridge.StartResult result = productUsbBridge.start();
+        switch (result) {
+            case CONNECTED:
+                productUsbReopenAttempts = 0;
                 productUsbStatus = "permission granted; bridge connected";
-            } else if (line.contains("failed") || line.contains("stopped") || line.contains("missing")) {
-                productUsbStatus = line;
-            }
-            status(line);
-        });
-        if (!productUsbBridge.start()) {
-            productUsbStatus = "permission granted; bridge unavailable";
-            closeProductUsbBridge();
+                status("Product USB bridge connected");
+                return;
+            case PERMISSION_REQUIRED:
+                productUsbStatus = "permission missing";
+                break;
+            case NOT_CONNECTED:
+                productUsbStatus = "accessory disconnected";
+                break;
+            case OPEN_FAILED:
+                productUsbStatus = "accessory open failed";
+                break;
+        }
+        closeProductUsbBridge(false);
+        status("Product USB " + productUsbStatus);
+        if (result == ProductUsbBridge.StartResult.OPEN_FAILED) {
+            scheduleProductUsbReopen();
         }
     }
 
-    private void closeProductUsbBridge() {
-        closeProductUsbBridge(false);
+    private void productUsbBridgeStatus(int generation, String line) {
+        if (generation != productUsbGeneration) {
+            return;
+        }
+        if (line.startsWith("Product USB host trusted")) {
+            productUsbStatus = "trusted; bridge connected";
+        } else if (line.startsWith("Product USB host approval required")) {
+            productUsbStatus = "host approval required";
+        } else if (line.startsWith("Product USB bridge stopped")) {
+            productUsbStatus = "bridge disconnected";
+        }
+        status(line);
+    }
+
+    private void productUsbBridgeEnded(int generation) {
+        if (generation == productUsbGeneration) {
+            closeProductUsbBridge(false);
+            scheduleProductUsbReopen();
+        }
+    }
+
+    private void scheduleProductUsbReopen() {
+        if (productUsbEnabled && productUsbReopenAttempts < PRODUCT_USB_REOPEN_LIMIT) {
+            productUsbReopenAttempts++;
+            mainHandler.postDelayed(productUsbReopen, PRODUCT_USB_REOPEN_DELAY_MS);
+        }
     }
 
     private void closeProductUsbBridge(boolean resetStatus) {
+        productUsbGeneration++;
+        mainHandler.removeCallbacks(productUsbReopen);
         if (productUsbBridge != null) {
             productUsbBridge.close();
             productUsbBridge = null;

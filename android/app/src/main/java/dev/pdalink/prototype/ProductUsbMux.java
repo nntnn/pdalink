@@ -1,0 +1,554 @@
+package dev.pdalink.prototype;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
+
+final class ProductUsbMux implements Closeable {
+    interface HostTrust {
+        boolean isTrusted(String fingerprint);
+        void requestApproval(String fingerprint, String hostName);
+    }
+
+    interface PayloadEncoder {
+        String encode(byte[] payload);
+    }
+
+    static final String CAPABILITY = "connect-mux-v1";
+    static final int CREDIT = 256 * 1024;
+    private static final int MAX_STREAMS = 64;
+    private static final int CONNECT_TIMEOUT_MS = 10_000;
+    private static final int CONNECT_HEADER_LIMIT = 8192;
+    private static final Pattern HOST_ID = Pattern.compile("[A-Za-z0-9.:_-]{1,128}");
+    private static final Pattern AUTHORITY = Pattern.compile(
+            "(?:[A-Za-z0-9_.-]{1,253}|\\[[0-9A-Fa-f:.]{1,45}\\]):[0-9]{1,5}");
+
+    private final DataInputStream input;
+    private final OutputStream output;
+    private final Closeable link;
+    private final int proxyPort;
+    private final HostTrust trust;
+    private final PayloadEncoder encodePayload;
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private final Object writeLock = new Object();
+    private final Map<Integer, Tunnel> streams = new HashMap<>();
+    private final ExecutorService workers = new ThreadPoolExecutor(
+            0, 2 * MAX_STREAMS, 15, TimeUnit.SECONDS, new SynchronousQueue<>(), task -> {
+                Thread worker = new Thread(task, "PdaLinkProductUsbStream");
+                worker.setDaemon(true);
+                return worker;
+            });
+    private volatile int generation;
+    private boolean muxApproved;
+    private boolean legacyApproved;
+    private int lastStreamId;
+
+    ProductUsbMux(
+            InputStream input,
+            OutputStream output,
+            Closeable link,
+            int proxyPort,
+            HostTrust trust,
+            PayloadEncoder encodePayload) {
+        this.input = ProductUsbFrames.bufferedSource(input);
+        this.output = output;
+        this.link = link;
+        this.proxyPort = proxyPort;
+        this.trust = trust;
+        this.encodePayload = encodePayload;
+    }
+
+    void serve() throws IOException {
+        try {
+            JSONObject ready = new JSONObject().put("version", 1).put("state", "ready");
+            control("device-ready", 0, ready, "", null, generation);
+            while (!closed.get()) {
+                dispatch(ProductUsbFrames.read(input));
+            }
+        } catch (JSONException ex) {
+            throw new IOException("Invalid Product USB control fields");
+        } finally {
+            close();
+        }
+    }
+
+    boolean isClosed() {
+        return closed.get();
+    }
+
+    private void dispatch(ProductUsbFrames.Frame frame) throws IOException, JSONException {
+        if (frame.binaryBody == null && "hello".equals(frame.type)) {
+            hello(frame);
+            return;
+        }
+        if (frame.id <= 0) {
+            throw new IOException("Invalid Product USB control stream ID");
+        }
+        if (frame.binaryBody == null && "stream-open".equals(frame.type)) {
+            open(frame);
+            return;
+        }
+
+        Tunnel tunnel;
+        synchronized (streams) {
+            tunnel = streams.get(frame.id);
+        }
+        if (tunnel == null) {
+            // DATA, WINDOW and FIN already in flight can arrive after a reset.
+            return;
+        }
+
+        if (frame.binaryBody != null) {
+            if (!tunnel.receive(frame)) {
+                tunnel.reset("invalid receive window");
+            }
+            return;
+        }
+        switch (frame.type) {
+            case "stream-window":
+                if (!tunnel.addCredit(ProductUsbFrames.protocolInteger(frame.fields, "credit"))) {
+                    tunnel.reset("invalid send window");
+                }
+                break;
+            case "stream-close":
+                tunnel.receiveFin();
+                break;
+            case "stream-error":
+                tunnel.finish();
+                break;
+            default:
+                tunnel.reset("unexpected stream frame");
+                break;
+        }
+    }
+
+    private void hello(ProductUsbFrames.Frame frame) throws IOException, JSONException {
+        clearStreams();
+        boolean muxRequested = hasCapability(frame.fields.optJSONArray("capabilities"), CAPABILITY);
+        lastStreamId = frame.id;
+        String fingerprint = frame.fields.optString("fingerprint", "").trim();
+        String hostName = frame.fields.optString("host_name", "");
+        if (!HOST_ID.matcher(hostName).matches()) {
+            hostName = "unknown";
+        }
+        boolean hasIdentity = HOST_ID.matcher(fingerprint).matches() && !"unknown".equals(fingerprint);
+        // A legacy PAC-only approval does not grant access to the CONNECT mux.
+        String approvalId = muxRequested ? CAPABILITY + "." + fingerprint : fingerprint;
+        boolean approved = hasIdentity && trust.isTrusted(approvalId);
+        muxApproved = muxRequested && approved;
+        legacyApproved = approved;
+        JSONArray capabilities = new JSONArray().put("proxy-pac");
+        if (muxRequested) {
+            capabilities.put(CAPABILITY);
+        }
+        JSONObject reply = new JSONObject()
+                .put("version", 1)
+                .put("permission", "granted")
+                .put("host_trust", approved ? "trusted" : "untrusted")
+                .put("fingerprint", hasIdentity ? fingerprint : "")
+                .put("capabilities", capabilities);
+        control("hello", frame.id, reply, "", null, generation);
+        if (hasIdentity && !approved) {
+            trust.requestApproval(approvalId, hostName);
+        }
+    }
+
+    private static boolean hasCapability(JSONArray capabilities, String wanted) {
+        if (capabilities != null) {
+            for (int i = 0; i < capabilities.length(); i++) {
+                if (wanted.equals(capabilities.optString(i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void open(ProductUsbFrames.Frame frame) throws IOException, JSONException {
+        if (!legacyApproved) {
+            error(frame.id, "host approval required", generation);
+            return;
+        }
+        if (muxApproved) {
+            if (frame.id <= lastStreamId) {
+                return;
+            }
+            lastStreamId = frame.id;
+        }
+        switch (frame.fields.optString("target")) {
+            case "proxy-pac":
+                reply(frame.id, "function FindProxyForURL(url, host) { return \"PROXY 127.0.0.1:"
+                        + proxyPort + "; DIRECT\"; }");
+                break;
+            case "health":
+                if (muxApproved) {
+                    reply(frame.id, "ok");
+                } else {
+                    error(frame.id, "feature not negotiated", generation);
+                }
+                break;
+            case "connect":
+                if (muxApproved) {
+                    openConnect(frame);
+                } else {
+                    error(frame.id, "feature not negotiated", generation);
+                }
+                break;
+            default:
+                error(frame.id, "unsupported stream target", generation);
+                break;
+        }
+    }
+
+    private void openConnect(ProductUsbFrames.Frame frame) throws IOException {
+        String authority = frame.fields.optString("authority");
+        if (!AUTHORITY.matcher(authority).matches() || !validPort(authority)) {
+            error(frame.id, "invalid CONNECT target", generation);
+            return;
+        }
+        Tunnel tunnel = null;
+        synchronized (streams) {
+            if (closed.get()) {
+                return;
+            }
+            if (streams.size() < MAX_STREAMS) {
+                tunnel = new Tunnel(frame.id, generation, authority);
+                streams.put(frame.id, tunnel);
+            }
+        }
+        if (tunnel == null) {
+            error(frame.id, "too many open streams", generation);
+            return;
+        }
+        try {
+            workers.execute(tunnel::run);
+        } catch (RejectedExecutionException ex) {
+            tunnel.reset("too many open streams");
+        }
+    }
+
+    private static boolean validPort(String authority) {
+        int port = Integer.parseInt(authority.substring(authority.lastIndexOf(':') + 1));
+        return port > 0 && port <= 65535;
+    }
+
+    private void reply(int id, String text) throws IOException {
+        control("stream-data", id, new JSONObject(),
+                encodePayload.encode(text.getBytes(StandardCharsets.UTF_8)), null, generation);
+        control("stream-close", id, new JSONObject(), "", null, generation);
+    }
+
+    private void error(int id, String reason, int session) throws IOException {
+        try {
+            control("stream-error", id, new JSONObject().put("reason", reason), "", null, session);
+        } catch (JSONException ex) {
+            throw new IOException("Could not encode Product USB reset");
+        }
+    }
+
+    private boolean control(
+            String type, int id, JSONObject fields, String payload, Tunnel tunnel, int session)
+            throws IOException {
+        return write(ProductUsbFrames.control(type, id, fields, payload), tunnel, session);
+    }
+
+    private boolean write(byte[] frame, Tunnel tunnel, int session) throws IOException {
+        synchronized (writeLock) {
+            if (closed.get() || generation != session || (tunnel != null && tunnel.finished)) {
+                return false;
+            }
+            try {
+                // The length and payload have to be written in the same USB transfer.
+                output.write(frame);
+                output.flush();
+                return true;
+            } catch (IOException ex) {
+                close();
+                throw ex;
+            }
+        }
+    }
+
+    private void clearStreams() {
+        List<Tunnel> previous;
+        synchronized (streams) {
+            generation++;
+            previous = new ArrayList<>(streams.values());
+            streams.clear();
+        }
+        for (Tunnel tunnel : previous) {
+            tunnel.finish();
+        }
+    }
+
+    @Override
+    public void close() {
+        if (closed.compareAndSet(false, true)) {
+            closeQuietly(link);
+            clearStreams();
+            workers.shutdownNow();
+        }
+    }
+
+    private static void closeQuietly(Closeable resource) {
+        try {
+            resource.close();
+        } catch (IOException ignored) {
+        }
+    }
+
+    private final class Tunnel {
+        private final int id;
+        private final int session;
+        private final String authority;
+        private final Socket socket = new Socket();
+
+        private volatile boolean finished;
+        private boolean opened;
+        private boolean receivedFin;
+        private boolean inputDone;
+        private boolean outputDone;
+        private int sendCredit = CREDIT;
+        private int receiveCredit = CREDIT;
+        private byte[] ring;
+        private int readAt;
+        private int buffered;
+
+        Tunnel(int id, int session, String authority) {
+            this.id = id;
+            this.session = session;
+            this.authority = authority;
+        }
+
+        void run() {
+            try {
+                socket.connect(new InetSocketAddress("127.0.0.1", proxyPort), CONNECT_TIMEOUT_MS);
+                socket.setSoTimeout(CONNECT_TIMEOUT_MS);
+                socket.setTcpNoDelay(true);
+                InputStream proxyInput = new BufferedInputStream(socket.getInputStream());
+                OutputStream proxyOutput = socket.getOutputStream();
+                proxyOutput.write(("CONNECT " + authority + " HTTP/1.1\r\nHost: "
+                        + authority + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                require200(proxyInput);
+                socket.setSoTimeout(0);
+                synchronized (this) {
+                    opened = true;
+                }
+                if (!control("stream-opened", id, new JSONObject(), "", this, session)) {
+                    finish();
+                    return;
+                }
+                workers.execute(() -> pumpToProxy(proxyOutput));
+                pumpFromProxy(proxyInput);
+            } catch (IOException | RejectedExecutionException ex) {
+                reset("proxy connection failed");
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                reset("stream cancelled");
+            }
+        }
+
+        private void pumpFromProxy(InputStream proxyInput) throws IOException, InterruptedException {
+            byte[] scratch = new byte[ProductUsbFrames.DATA_SIZE];
+            while (true) {
+                int allowed = awaitSendCredit();
+                if (allowed == 0) {
+                    return;
+                }
+                int count = proxyInput.read(scratch, 0, allowed);
+                if (count < 0) {
+                    if (control("stream-close", id, new JSONObject(), "", this, session)) {
+                        directionDone(false);
+                    }
+                    return;
+                }
+                synchronized (this) {
+                    sendCredit -= count;
+                }
+                if (!write(ProductUsbFrames.data(id, scratch, count), this, session)) {
+                    return;
+                }
+            }
+        }
+
+        private void pumpToProxy(OutputStream proxyOutput) {
+            byte[] scratch = new byte[ProductUsbFrames.DATA_SIZE];
+            try {
+                while (true) {
+                    int count = take(scratch);
+                    if (count == 0) {
+                        return;
+                    }
+                    if (count < 0) {
+                        socket.shutdownOutput();
+                        directionDone(true);
+                        return;
+                    }
+                    proxyOutput.write(scratch, 0, count);
+                    synchronized (this) {
+                        receiveCredit += count;
+                    }
+                    if (!control("stream-window", id, new JSONObject().put("credit", count),
+                            "", this, session)) {
+                        return;
+                    }
+                }
+            } catch (IOException | JSONException ex) {
+                reset("proxy stream failed");
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                reset("stream cancelled");
+            }
+        }
+
+        synchronized int awaitSendCredit() throws InterruptedException {
+            while (!finished && sendCredit == 0) {
+                wait();
+            }
+            return finished ? 0 : Math.min(sendCredit, ProductUsbFrames.DATA_SIZE);
+        }
+
+        synchronized boolean addCredit(int count) {
+            if (finished) {
+                return true;
+            }
+            if (!opened || count <= 0 || count > CREDIT - sendCredit) {
+                return false;
+            }
+            sendCredit += count;
+            notifyAll();
+            return true;
+        }
+
+        synchronized boolean receive(ProductUsbFrames.Frame frame) {
+            if (finished) {
+                return true;
+            }
+            int count = frame.dataLength();
+            if (!opened || receivedFin || count > receiveCredit) {
+                return false;
+            }
+            if (ring == null) {
+                ring = new byte[CREDIT];
+            }
+            int writeAt = (readAt + buffered) % ring.length;
+            int first = Math.min(count, ring.length - writeAt);
+            frame.copyData(0, ring, writeAt, first);
+            frame.copyData(first, ring, 0, count - first);
+            buffered += count;
+            receiveCredit -= count;
+            notifyAll();
+            return true;
+        }
+
+        private synchronized int take(byte[] scratch) throws InterruptedException {
+            while (!finished && buffered == 0 && !receivedFin) {
+                wait();
+            }
+            if (finished) {
+                return 0;
+            }
+            if (buffered == 0) {
+                return -1;
+            }
+            int count = Math.min(scratch.length, buffered);
+            int first = Math.min(count, ring.length - readAt);
+            System.arraycopy(ring, readAt, scratch, 0, first);
+            System.arraycopy(ring, 0, scratch, first, count - first);
+            readAt = (readAt + count) % ring.length;
+            buffered -= count;
+            return count;
+        }
+
+        synchronized void receiveFin() {
+            receivedFin = true;
+            notifyAll();
+        }
+
+        private void directionDone(boolean sentToProxy) {
+            boolean drained;
+            synchronized (this) {
+                if (sentToProxy) {
+                    outputDone = true;
+                } else {
+                    inputDone = true;
+                }
+                drained = inputDone && outputDone;
+            }
+            if (drained) {
+                finish();
+            }
+        }
+
+        void reset(String reason) {
+            if (finish()) {
+                try {
+                    error(id, reason, session);
+                } catch (IOException ignored) {
+                    // A broken write already closes the accessory session.
+                }
+            }
+        }
+
+        boolean finish() {
+            synchronized (this) {
+                if (finished) {
+                    return false;
+                }
+                finished = true;
+                ring = null;
+                notifyAll();
+            }
+            synchronized (streams) {
+                if (streams.get(id) == this) {
+                    streams.remove(id);
+                }
+            }
+            closeQuietly(socket);
+            return true;
+        }
+    }
+
+    private static void require200(InputStream input) throws IOException {
+        ByteArrayOutputStream header = new ByteArrayOutputStream();
+        int trailer = 0;
+        while (header.size() < CONNECT_HEADER_LIMIT) {
+            int value = input.read();
+            if (value < 0) {
+                break;
+            }
+            header.write(value);
+            trailer = (trailer << 8) | value;
+            if (trailer == 0x0d0a0d0a) {
+                String response = new String(header.toByteArray(), StandardCharsets.US_ASCII);
+                if (response.startsWith("HTTP/1.1 200 ") || response.startsWith("HTTP/1.0 200 ")) {
+                    return;
+                }
+                break;
+            }
+        }
+        throw new IOException("Loopback proxy rejected CONNECT");
+    }
+}
