@@ -31,6 +31,8 @@ use std::{
 };
 
 use futures_util::StreamExt;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use zbus::{MatchRule, MessageStream, message::Type, proxy::SignalStream, zvariant::OwnedValue};
 
 use serde::Deserialize;
@@ -39,51 +41,324 @@ use zbus::zvariant::{ObjectPath, Value};
 use crate::{
     app::{Result, problem},
     privileged,
+    radio::Peer,
 };
 
-pub struct DiscoverySignals {
+const BSS: &str = "fi.w1.wpa_supplicant1.BSS";
+pub const MAX_BEACON_AGE: Duration = Duration::from_secs(3);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+const PASSIVE_SCAN_TIMEOUT: Duration = Duration::from_secs(12);
+
+pub struct Discovery<'a> {
+    bus: &'a Connection,
+    interface: Proxy<'a>,
+    device: Proxy<'a>,
     peers: SignalStream<'static>,
-    bsses: SignalStream<'static>,
-    peer_path: String,
+    added: SignalStream<'static>,
+    scanned: SignalStream<'static>,
+    started: Instant,
 }
 
-impl DiscoverySignals {
-    pub async fn subscribe(bus: &Connection, iface: &str, go_address: &str) -> zbus::Result<Self> {
+impl<'a> Discovery<'a> {
+    pub async fn subscribe(bus: &'a Connection, iface: &str) -> zbus::Result<Self> {
         let manager = Proxy::new(bus, NAME, PATH, NAME).await?;
         let path: OwnedObjectPath = manager.call("GetInterface", &(iface,)).await?;
-        let peer_path = format!("{path}/Peers/{}", go_address.replace(':', ""));
-        let device = Proxy::new(bus, NAME, path.as_str(), P2P_DEVICE).await?;
-        let interface = Proxy::new(bus, NAME, path.as_str(), INTERFACE).await?;
+        let device = Proxy::new(bus, NAME, path.clone(), P2P_DEVICE).await?;
+        let interface: Proxy = zbus::proxy::Builder::new(bus)
+            .destination(NAME)?
+            .path(path)?
+            .interface(INTERFACE)?
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await?;
         Ok(Self {
             peers: device.receive_signal("DeviceFound").await?,
-            bsses: interface.receive_signal("BSSAdded").await?,
-            peer_path,
+            added: interface.receive_signal("BSSAdded").await?,
+            scanned: interface.receive_signal("ScanDone").await?,
+            started: Instant::now(),
+            bus,
+            interface,
+            device,
         })
     }
 
-    pub async fn matching_event(&mut self, ssid: &str) {
+    pub async fn wait(
+        &mut self,
+        ssid: &str,
+        address: Option<&str>,
+        skip_frequency: Option<i32>,
+        max_age: Duration,
+    ) -> Result<Peer> {
+        let peer_suffix = address.map(|address| format!("/Peers/{}", address.replace(':', "")));
         loop {
-            tokio::select! {
+            let matches = tokio::select! {
                 Some(peer) = self.peers.next() => {
-                    if peer.body().deserialize::<OwnedObjectPath>()
-                        .is_ok_and(|path| path.as_str() == self.peer_path)
-                    {
-                        return;
-                    }
+                    peer.body().deserialize::<OwnedObjectPath>().is_ok_and(|path| {
+                        peer_suffix.as_deref().is_none_or(|suffix| path.as_str().ends_with(suffix))
+                    })
                 }
-                Some(bss) = self.bsses.next() => {
-                    if let Ok((_, mut properties)) = bss.body()
-                        .deserialize::<(OwnedObjectPath, HashMap<String, OwnedValue>)>()
-                        && properties.remove("SSID")
-                            .and_then(|value| Vec::<u8>::try_from(value).ok())
-                            .is_some_and(|name| name == ssid.as_bytes())
-                    {
-                        return;
-                    }
+                Some(bss) = self.added.next() => {
+                    bss.body().deserialize::<(OwnedObjectPath, HashMap<String, OwnedValue>)>()
+                        .is_ok_and(|(_, mut properties)| bss_ssid(&mut properties).as_deref() == Some(ssid.as_bytes()))
                 }
+                Some(scan) = self.scanned.next() => scan.body().deserialize::<bool>().unwrap_or(false),
                 else => pending().await,
+            };
+            if matches
+                && let Some(peer) = self.current_beacon(ssid, address, max_age).await?
+                && skip_frequency != Some(peer.frequency)
+            {
+                return Ok(peer);
             }
         }
+    }
+
+    async fn current_beacon(
+        &self,
+        ssid: &str,
+        address: Option<&str>,
+        max_age: Duration,
+    ) -> Result<Option<Peer>> {
+        let paths: Vec<OwnedObjectPath> = self.interface.get_property("BSSs").await?;
+        let mut observations = futures_util::stream::iter(paths)
+            .map(|path| async move {
+                let proxy = Proxy::new(self.bus, NAME, path, "org.freedesktop.DBus.Properties")
+                    .await
+                    .ok()?;
+                let properties = proxy.call("GetAll", &(BSS,)).await.ok()?;
+                beacon(properties, ssid, address, self.started.elapsed(), max_age)
+            })
+            .buffer_unordered(16)
+            .filter_map(std::future::ready);
+        let peer = observations.next().await;
+        if peer.is_some() && observations.next().await.is_some() {
+            return Err(problem(
+                "more than one current Wi-Fi Direct beacon matches the registered group",
+            ));
+        }
+        Ok(peer)
+    }
+}
+
+pub async fn discover(
+    bus: &Connection,
+    iface: &str,
+    ssid: &str,
+    address: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<Peer> {
+    let mut scan = tokio::select! {
+        () = cancel.cancelled() => return Err(problem("Wi-Fi join cancelled")),
+        result = Discovery::subscribe(bus, iface) => result.map_err(|e| {
+            problem(format!("Wi-Fi Direct discovery could not access wpa_supplicant D-Bus ({e})"))
+        })?,
+    };
+    let options = HashMap::from([
+        ("Timeout", Value::from(DISCOVERY_TIMEOUT.as_secs() as i32)),
+        ("DiscoveryType", Value::from("progressive")),
+    ]);
+    let outcome = async {
+        scan.device.call::<_, _, ()>("Find", &(options,)).await?;
+        tokio::time::timeout(
+            DISCOVERY_TIMEOUT,
+            scan.wait(ssid, address, None, MAX_BEACON_AGE),
+        )
+        .await?
+    };
+    let result = tokio::select! {
+        () = cancel.cancelled() => Err(problem("Wi-Fi join cancelled")),
+        result = outcome => result,
+    };
+    // Clean up a Find even if cancellation raced with the D-Bus method reply.
+    let _ = scan.device.call::<_, _, ()>("StopFind", &()).await;
+    if !result
+        .as_ref()
+        .is_err_and(|error| error.is::<tokio::time::error::Elapsed>())
+    {
+        return result;
+    }
+    if let Some(peer) = scan.current_beacon(ssid, address, MAX_BEACON_AGE).await? {
+        return Ok(peer);
+    }
+
+    // A P2P Find can skip channels marked no-IR. A passive scan can receive the
+    // operating GO's beacon there without initiating any transmission or roam.
+    let options = HashMap::from([
+        ("Type", Value::from("passive")),
+        ("AllowRoam", Value::from(false)),
+    ]);
+    scan.started = Instant::now();
+    let outcome = async {
+        scan.interface.call::<_, _, ()>("Scan", &(options,)).await?;
+        tokio::time::timeout(
+            PASSIVE_SCAN_TIMEOUT,
+            scan.wait(ssid, address, None, PASSIVE_SCAN_TIMEOUT),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(problem(
+                "Wi-Fi Direct discovery found no fresh beacon for the registered group",
+            ))
+        })
+    };
+    tokio::select! {
+        () = cancel.cancelled() => Err(problem("Wi-Fi join cancelled")),
+        result = outcome => result,
+    }
+}
+
+fn bss_ssid(properties: &mut HashMap<String, OwnedValue>) -> Option<Vec<u8>> {
+    Vec::try_from(properties.remove("SSID")?).ok()
+}
+
+fn beacon(
+    mut properties: HashMap<String, OwnedValue>,
+    ssid: &str,
+    address: Option<&str>,
+    elapsed: Duration,
+    max_age: Duration,
+) -> Option<Peer> {
+    if bss_ssid(&mut properties)?.as_slice() != ssid.as_bytes() {
+        return None;
+    }
+    let age: u32 = properties.remove("Age")?.try_into().ok()?;
+    let age = Duration::from_secs(age.into());
+    // Age has whole-second resolution. A passive full-band scan can take
+    // longer than the age accepted for an unsolicited wake-up signal.
+    if age >= max_age || age.as_secs() > elapsed.as_secs() {
+        return None;
+    }
+    let frequency: u16 = properties.remove("Frequency")?.try_into().ok()?;
+    let bssid = format_mac(&Vec::try_from(properties.remove("BSSID")?).ok()?)?;
+    let identity = go_address(&Vec::try_from(properties.remove("IEs")?).ok()?)?;
+    if frequency == 0 || address.is_some_and(|address| address != identity) {
+        return None;
+    }
+    Some(Peer {
+        address: identity,
+        frequency: frequency.into(),
+        bssid,
+    })
+}
+
+fn format_mac(bytes: &[u8]) -> Option<String> {
+    let [a, b, c, d, e, f] = *bytes else {
+        return None;
+    };
+    (bytes != [0; 6]).then(|| format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}"))
+}
+
+fn go_address(mut ies: &[u8]) -> Option<String> {
+    let mut attributes = Vec::new();
+    while let [kind, len, rest @ ..] = ies {
+        let (body, remaining) = rest.split_at_checked(usize::from(*len))?;
+        if *kind == 221
+            && let Some(p2p) = body.strip_prefix(&[0x50, 0x6f, 0x9a, 0x09])
+        {
+            attributes.extend_from_slice(p2p);
+        }
+        ies = remaining;
+    }
+    let mut attributes = attributes.as_slice();
+    let mut address = None;
+    while let [kind, lo, hi, rest @ ..] = attributes {
+        let (body, remaining) = rest.split_at_checked(u16::from_le_bytes([*lo, *hi]).into())?;
+        // Device ID or Device Info. The transmitter BSSID can differ from both.
+        if matches!(*kind, 3 | 13) {
+            let device = format_mac(body.get(..6)?)?;
+            if address.as_ref().is_some_and(|known| *known != device) {
+                return None;
+            }
+            address = Some(device);
+        }
+        attributes = remaining;
+    }
+    address
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    fn properties(frequency: u16, age: u32) -> HashMap<String, OwnedValue> {
+        HashMap::from([
+            (
+                "SSID".into(),
+                Value::from(b"DIRECT-test".as_slice()).try_into().unwrap(),
+            ),
+            (
+                "BSSID".into(),
+                Value::from(vec![2u8, 0, 0, 0, 0, 1]).try_into().unwrap(),
+            ),
+            // A P2P Device Info attribute split across two vendor IEs.
+            (
+                "IEs".into(),
+                Value::from(vec![
+                    221u8, 9, 0x50, 0x6f, 0x9a, 9, 13, 6, 0, 2, 0, 221, 8, 0x50, 0x6f, 0x9a, 9, 0,
+                    0, 0, 2,
+                ])
+                .try_into()
+                .unwrap(),
+            ),
+            ("Frequency".into(), frequency.into()),
+            ("Age".into(), age.into()),
+        ])
+    }
+
+    #[test]
+    fn requires_a_current_bss_with_the_registered_device_identity() {
+        let elapsed = Duration::from_secs(1);
+        let address = Some("02:00:00:00:00:02");
+        assert!(
+            beacon(
+                properties(5180, 2),
+                "DIRECT-test",
+                address,
+                elapsed,
+                MAX_BEACON_AGE
+            )
+            .is_none()
+        );
+        assert!(
+            beacon(
+                properties(5180, 4),
+                "DIRECT-test",
+                address,
+                Duration::from_secs(10),
+                MAX_BEACON_AGE
+            )
+            .is_none()
+        );
+        assert!(
+            beacon(
+                properties(5745, 0),
+                "DIRECT-test",
+                Some("02:00:00:00:00:01"),
+                elapsed,
+                MAX_BEACON_AGE
+            )
+            .is_none()
+        );
+        assert!(
+            beacon(
+                properties(5745, 0),
+                "DIRECT-other",
+                address,
+                elapsed,
+                MAX_BEACON_AGE
+            )
+            .is_none()
+        );
+        let current = beacon(
+            properties(5745, 0),
+            "DIRECT-test",
+            address,
+            elapsed,
+            MAX_BEACON_AGE,
+        )
+        .unwrap();
+        assert_eq!(current.frequency, 5745);
+        assert_eq!(current.bssid, "02:00:00:00:00:01");
     }
 }
 

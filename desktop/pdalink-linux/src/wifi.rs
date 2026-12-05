@@ -1,6 +1,6 @@
 use std::{
+    fmt,
     fs::{self, File, OpenOptions},
-    future::pending,
     io,
     net::Ipv4Addr,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -17,7 +17,7 @@ use rtnetlink::{
     packet_route::route::{RouteAddress, RouteAttribute, RouteType},
 };
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, sleep_until};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -48,12 +48,26 @@ pub struct RegisteredPeer {
     peer: Peer,
 }
 
-// Passive signals can be sparse while NM has a good home connection. Limit
-// supplemental scans to social channels and give the home link quiet time.
+#[derive(Debug)]
+pub struct GoJoinFailure {
+    pub code: &'static str,
+    pub frequency: i32,
+    detail: String,
+}
+
+impl fmt::Display for GoJoinFailure {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(output, "{}", self.detail)
+    }
+}
+
+impl std::error::Error for GoJoinFailure {}
+
 pub async fn wait_for_registered_peer(
     paths: &Paths,
     profile: &ConnectionProfile,
     cancel: &CancellationToken,
+    skip_frequency: Option<i32>,
 ) -> Result<Option<RegisteredPeer>> {
     let Some(registration) = Registration::load(paths)?.filter(|registration| {
         profile.transport == Transport::WifiDirect
@@ -66,68 +80,27 @@ pub async fn wait_for_registered_peer(
         return Ok(None);
     };
     let owner = registration.owner()?;
-    let iface = &registration.iface;
-    let ssid = &registration.ssid;
-    let device_iface = registration.device_iface();
-    let subscribe = async {
+    let observe = async {
         let nm = NetworkManager::connect().await?;
-        let signals = supplicant::DiscoverySignals::subscribe(nm.bus(), iface, &address)
-            .await
-            .ok();
-        Ok::<_, crate::app::Error>((nm, signals))
+        let mut discovery = supplicant::Discovery::subscribe(nm.bus(), &registration.iface).await?;
+        let peer = discovery
+            .wait(
+                &registration.ssid,
+                Some(&address),
+                skip_frequency,
+                supplicant::MAX_BEACON_AGE,
+            )
+            .await?;
+        Ok(Some(RegisteredPeer {
+            owner,
+            observed_at: Instant::now(),
+            peer,
+        }))
     };
-    let (nm, mut signals) = tokio::select! {
-        () = cancel.cancelled() => return Ok(None),
-        result = subscribe => result?,
-    };
-    let initial =
-        radio::BeaconObservation::start(iface, ssid, Some(&address), Some(3), cancel).await;
-    let mut next_scan = Instant::now() + Duration::from_secs(3);
-    while !cancel.is_cancelled() {
-        let matching_event = async {
-            match (&mut signals, &initial) {
-                (Some(signals), Ok(_)) => signals.matching_event(ssid).await,
-                _ => pending().await,
-            }
-        };
-        let peer = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Ok(None),
-            () = sleep_until(next_scan) => {
-                next_scan = Instant::now() + Duration::from_secs(9);
-                let Ok(_lock) = Wifi::lock(paths) else { continue };
-                let device = tokio::select! {
-                    () = cancel.cancelled() => return Ok(None),
-                    device = nm.device(&device_iface) => device,
-                };
-                let Ok(device) = device else { continue };
-                let state = tokio::select! {
-                    () = cancel.cancelled() => return Ok(None),
-                    state = nm.device_state(&device) => state,
-                };
-                if !state.is_ok_and(|state| state == 30) {
-                    continue;
-                }
-                radio::scan_social(iface, ssid, &address, cancel).await.ok().flatten()
-            }
-            () = matching_event => {
-                // A peer alone also exists when its group is off. Require a
-                // fresh, exact SSID/GO beacon the same way active discovery does.
-                match &initial {
-                    Ok(initial) => initial.fresh_peer(iface, ssid, Some(&address), cancel).await.ok().flatten(),
-                    Err(_) => None,
-                }
-            }
-        };
-        if let Some(peer) = peer {
-            return Ok(Some(RegisteredPeer {
-                owner,
-                observed_at: Instant::now(),
-                peer,
-            }));
-        }
+    tokio::select! {
+        () = cancel.cancelled() => Ok(None),
+        result = observe => result,
     }
-    Ok(None)
 }
 
 pub struct Wifi<'a> {
@@ -294,7 +267,9 @@ impl Wifi<'_> {
         if profile.transport == Transport::WifiDirect {
             let capability = radio::capability(&iface, options.cancel).await?;
             if capability.channels > 0 {
-                let peer = radio::discover(&iface, &profile.ssid, None, options.cancel).await?;
+                let peer =
+                    supplicant::discover(nm.bus(), &iface, &profile.ssid, None, options.cancel)
+                        .await?;
                 native = capability.channels > 1
                     || capability
                         .frequency
@@ -366,11 +341,17 @@ impl Wifi<'_> {
                 status.connection.set_link(CheckState::Failed);
             }
             status.last_error = error.to_string();
-            status.last_error_code = "wifi-direct-failed".into();
+            status.last_error_code = error
+                .downcast_ref::<GoJoinFailure>()
+                .map_or("wifi-direct-failed", |failure| failure.code)
+                .into();
             status.mode = RECOVERING.into();
             state::publish(self.paths, &mut status)?;
-            if previous.mode != status.mode {
-                eprintln!("Wi-Fi recovery: {}", status.last_error);
+            if previous.mode != status.mode || previous.last_error_code != status.last_error_code {
+                eprintln!(
+                    "Wi-Fi recovery: {} ({})",
+                    status.last_error, status.last_error_code
+                );
             }
             return Err(error);
         }
@@ -435,7 +416,10 @@ impl Wifi<'_> {
                 status.connection.set_link(CheckState::Failed);
             }
             status.last_error = error.to_string();
-            status.last_error_code = "wifi-direct-failed".into();
+            status.last_error_code = error
+                .downcast_ref::<GoJoinFailure>()
+                .map_or("wifi-direct-failed", |failure| failure.code)
+                .into();
             status.mode = RECOVERING.into();
             let published = state::publish(self.paths, status);
             if current.is_none()
@@ -472,7 +456,8 @@ impl Wifi<'_> {
         let peer = match discovered {
             Some(peer) => peer,
             None => {
-                radio::discover(
+                supplicant::discover(
+                    nm.bus(),
                     &registration.iface,
                     &profile.ssid,
                     Some(expected),
@@ -505,16 +490,30 @@ impl Wifi<'_> {
         )
         .await?;
         eprintln!("Wi-Fi Direct group formation failed; refreshing the registered beacon");
-        let peer = radio::discover(
+        let peer = supplicant::discover(
+            nm.bus(),
             &registration.iface,
             &profile.ssid,
             Some(expected),
             options.cancel,
         )
         .await?;
-        self.join_native_attempt(nm, registration, profile, options, &device, peer)
-            .await?
-            .ok_or_else(|| problem("Wi-Fi Direct key negotiation failed"))
+        let frequency = peer.frequency;
+        match self
+            .join_native_attempt(nm, registration, profile, options, &device, peer)
+            .await
+        {
+            Ok(Some(iface)) => Ok(iface),
+            Ok(None) if (4900..5900).contains(&frequency) => Err(Box::new(GoJoinFailure {
+                code: "go-5ghz-join-failed",
+                frequency,
+                detail: format!(
+                    "Wi-Fi Direct group formation failed at {frequency} MHz with home Wi-Fi active"
+                ),
+            })),
+            Ok(None) => Err(problem("Wi-Fi Direct key negotiation failed")),
+            Err(error) => Err(error),
+        }
     }
 
     async fn join_native_attempt(
@@ -534,6 +533,16 @@ impl Wifi<'_> {
             return Err(problem(
                 "discovered phone does not match the registered group owner",
             ));
+        }
+        if let Some(detail) = radio::capability(&registration.iface, options.cancel)
+            .await?
+            .incompatibility(peer.frequency)
+        {
+            return Err(Box::new(GoJoinFailure {
+                code: "go-band-unsupported",
+                frequency: peer.frequency,
+                detail,
+            }));
         }
         let name = registration.device_iface();
         let owner = registration.owner()?;
@@ -614,11 +623,15 @@ impl Wifi<'_> {
                             Ok(None)
                         }
                     }
-                    result = &mut ip_setup => result.map(Some),
+                    result = &mut ip_setup => match result {
+                        Err(_) if !(70..=100).contains(&nm.device_state(device).await?) && !options.cancel.is_cancelled() => Ok(None),
+                        result => result.map(Some),
+                    },
                 }
             };
             // Preserve the strongest observed failure stage on timeout.
             match phase(finish, options.timeout, options.cancel, "Wi-Fi Direct IP setup timed out").await {
+                Err(_) if !options.cancel.is_cancelled() && stage == "Wi-Fi Direct key negotiation failed" => Ok(None),
                 Err(_) if !options.cancel.is_cancelled() => Err(problem(stage)),
                 result => result,
             }
@@ -665,7 +678,8 @@ impl Wifi<'_> {
             let peer = match discovered {
                 Some(peer) => peer,
                 None => {
-                    radio::discover(
+                    supplicant::discover(
+                        nm.bus(),
                         &registration.iface,
                         &profile.ssid,
                         Some(address),

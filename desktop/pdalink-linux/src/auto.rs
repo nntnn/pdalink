@@ -9,7 +9,8 @@ use crate::{
     app::Result,
     state::PROXY_READY,
     wifi::{
-        DEFAULT_TIMEOUT, JoinOptions, RegisteredPeer, Wifi, load_profile, wait_for_registered_peer,
+        DEFAULT_TIMEOUT, GoJoinFailure, JoinOptions, RegisteredPeer, Wifi, load_profile,
+        wait_for_registered_peer,
     },
 };
 
@@ -51,6 +52,7 @@ async fn backoff(
     wake: &tokio::sync::Notify,
     delay: Duration,
     watch_group: bool,
+    skip_frequency: Option<i32>,
 ) -> Result<Option<RegisteredPeer>> {
     let wait = async {
         tokio::select! {
@@ -64,7 +66,7 @@ async fn backoff(
         return Ok(None);
     }
     let cancel = daemon.child_token();
-    let observe = wait_for_registered_peer(paths, profile, &cancel);
+    let observe = wait_for_registered_peer(paths, profile, &cancel, skip_frequency);
     tokio::pin!(observe);
     tokio::select! {
         biased;
@@ -182,7 +184,7 @@ pub async fn supervise(
                     () = wake.notified() => next_probe = Instant::now(),
                 }
             }
-            Err(_) => {
+            Err(error) => {
                 next_probe = Instant::now();
                 let state = RuntimeState::load(&paths.state_file())?;
                 let link_ready = state
@@ -200,14 +202,28 @@ pub async fn supervise(
                     pac_failures = 0;
                 }
                 failures = failures.saturating_add(1);
-                let delay = RetryPolicy::AutoConnect
-                    .next_delay(failures)
-                    .expect("automatic retries are unbounded");
+                let skip_frequency = error.downcast_ref::<GoJoinFailure>().map(|go| go.frequency);
+                let delay = if skip_frequency.is_some() {
+                    Duration::from_secs(120)
+                } else {
+                    RetryPolicy::AutoConnect
+                        .next_delay(failures)
+                        .expect("automatic retries are unbounded")
+                };
                 eprintln!(
                     "Wi-Fi Direct retry {failures}: backoff {}s",
                     delay.as_secs()
                 );
-                discovered = backoff(paths, &profile, daemon, wake, delay, !link_ready).await?;
+                discovered = backoff(
+                    paths,
+                    &profile,
+                    daemon,
+                    wake,
+                    delay,
+                    !link_ready,
+                    skip_frequency,
+                )
+                .await?;
             }
         }
     }
