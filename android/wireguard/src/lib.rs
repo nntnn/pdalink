@@ -19,6 +19,7 @@ use std::{
 use tokio::sync::mpsc as async_mpsc;
 
 const MTU: usize = 1400;
+const UDP_SOCKET_BUFFER_SIZE: usize = 1024 * 1024;
 const MAX_PEERS: usize = 16;
 const DNS_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 66, 0, 1);
 
@@ -62,11 +63,11 @@ impl Server {
     ) -> io::Result<(Self, SocketAddr)> {
         let socket = UdpSocket::bind(address)?;
         socket.set_nonblocking(true)?;
-        // Long TCP windows and multiple peers can burst on the encrypted datagram socket.
-        // The system caps the requested sizes according to its normal per-app limits.
+        // Wide TCP windows can burst encrypted payloads and their returning ACKs.
+        // Keep one fixed socket budget for the server, subject to the kernel caps.
         let buffers = socket2::SockRef::from(&socket);
-        let _ = buffers.set_recv_buffer_size(512 * 1024);
-        let _ = buffers.set_send_buffer_size(512 * 1024);
+        let _ = buffers.set_recv_buffer_size(UDP_SOCKET_BUFFER_SIZE);
+        let _ = buffers.set_send_buffer_size(UDP_SOCKET_BUFFER_SIZE);
         let address = socket.local_addr()?;
         let sender = socket.try_clone()?;
         let relay = relay::Relay::new(resolve_dns, policy)?;
