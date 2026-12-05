@@ -2,6 +2,7 @@ package dev.pdalink.prototype;
 
 import android.annotation.TargetApi;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.net.wifi.p2p.WifiP2pConfig;
 import android.os.Build;
 
@@ -9,6 +10,7 @@ final class WifiDirectBand {
     static final String AUTO = "auto";
     static final String BAND_2_GHZ = "2ghz";
     static final String BAND_5_GHZ = "5ghz";
+    private static final String PREF_USER_SELECTED_BAND = "wifi_direct_band_user_selected";
 
     private static final String PREFS_NAME = "pdalink_proxy";
     private static final String PREF_WIFI_DIRECT_BAND = "wifi_direct_band";
@@ -28,9 +30,13 @@ final class WifiDirectBand {
     }
 
     static String load(Context context) {
-        String saved = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(PREF_WIFI_DIRECT_BAND, AUTO);
-        String normalized = normalize(saved);
+        SharedPreferences preferences =
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        String normalized = normalize(preferences.getString(PREF_WIFI_DIRECT_BAND, BAND_2_GHZ));
+        // Earlier versions also saved Automatic on an ordinary start.
+        if (AUTO.equals(normalized) && !preferences.getBoolean(PREF_USER_SELECTED_BAND, false)) {
+            normalized = BAND_2_GHZ;
+        }
         return supportsSelection() ? normalized : AUTO;
     }
 
@@ -39,6 +45,7 @@ final class WifiDirectBand {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(PREF_WIFI_DIRECT_BAND, normalized)
+                .putBoolean(PREF_USER_SELECTED_BAND, true)
                 .apply();
         return normalized;
     }

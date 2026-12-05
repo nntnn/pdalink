@@ -16,13 +16,22 @@ class AndroidWifiBandContractTest(unittest.TestCase):
         cls.layout = (ROOT / "android/app/src/main/res/layout/activity_main.xml").read_text(encoding="utf-8")
         cls.strings = (ROOT / "android/app/src/main/res/values/strings.xml").read_text(encoding="utf-8")
 
-    def test_activity_exposes_all_band_choices_and_sends_selection(self):
+    def test_activity_exposes_and_saves_all_band_choices(self):
         self.assertIn('android:id="@+id/wifi_band_automatic"', self.layout)
         self.assertIn('android:id="@+id/wifi_band_24"', self.layout)
         self.assertIn('android:id="@+id/wifi_band_5"', self.layout)
-        self.assertIn("intent.putExtra(ProxyActions.EXTRA_WIFI_BAND, selectedWifiBand)", self.activity)
+        self.assertIn("WifiDirectBand.save(this, selectedWifiBand)", self.activity)
+        self.assertNotIn("intent.putExtra(ProxyActions.EXTRA_WIFI_BAND, selectedWifiBand)", self.activity)
         self.assertIn("WifiDirectBand.supportsSelection()", self.activity)
         self.assertNotIn("selectWifiBandInUi", self.activity)
+
+    def test_legacy_automatic_default_and_trial_preference(self):
+        self.assertIn("getString(PREF_WIFI_DIRECT_BAND, BAND_2_GHZ)", self.band)
+        self.assertIn("!preferences.getBoolean(PREF_USER_SELECTED_BAND, false)", self.band)
+        self.assertIn(".putBoolean(PREF_USER_SELECTED_BAND, true)", self.band)
+        self.assertIn("WifiDirectBand.normalize(intent.getStringExtra(ProxyActions.EXTRA_WIFI_BAND))", self.service)
+        self.assertIn(": WifiDirectBand.load(this)", self.service)
+        self.assertNotIn("WifiDirectBand.save(", self.service)
 
     def test_service_builds_configured_group_without_silent_band_fallback(self):
         self.assertIn("new WifiP2pConfig.Builder()", self.service)

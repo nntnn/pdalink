@@ -1038,7 +1038,6 @@ public class MainActivity extends Activity {
     private void sendWifiDirectAction() {
         Intent intent = new Intent(this, ProxyService.class);
         intent.setAction(ProxyActions.ACTION_START_WIFI_DIRECT);
-        intent.putExtra(ProxyActions.EXTRA_WIFI_BAND, selectedWifiBand);
         if (Build.VERSION.SDK_INT >= 26) {
             startForegroundService(intent);
         } else {

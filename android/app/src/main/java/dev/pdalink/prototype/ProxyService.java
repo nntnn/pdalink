@@ -174,13 +174,13 @@ public class ProxyService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
-        if (ProxyActions.ACTION_START_WIFI_DIRECT.equals(action)
-                && intent.hasExtra(ProxyActions.EXTRA_WIFI_BAND)) {
-            requestedWifiBand = WifiDirectBand.save(
-                    this,
-                    intent.getStringExtra(ProxyActions.EXTRA_WIFI_BAND));
-        }
         if (ProxyActions.ACTION_START_WIFI_DIRECT.equals(action)) {
+            // The DUMP-protected service can override the band for one test session.
+            // Starts without the override always reload the user's saved choice.
+            requestedWifiBand = WifiDirectBand.supportsSelection()
+                    && intent.hasExtra(ProxyActions.EXTRA_WIFI_BAND)
+                    ? WifiDirectBand.normalize(intent.getStringExtra(ProxyActions.EXTRA_WIFI_BAND))
+                    : WifiDirectBand.load(this);
             boolean switching = localHotspotEnabled || localHotspotReservation != null;
             if (switching) {
                 stopLocalHotspot();
