@@ -447,6 +447,7 @@ class WindowsToolScriptTest(unittest.TestCase):
         activity = (ROOT / "android/app/src/main/java/dev/pdalink/prototype/MainActivity.java").read_text()
         service = (ROOT / "android/app/src/main/java/dev/pdalink/prototype/ProxyService.java").read_text()
         bridge = (ROOT / "android/app/src/main/java/dev/pdalink/prototype/ProductUsbBridge.java").read_text()
+        mux = (ROOT / "android/app/src/main/java/dev/pdalink/prototype/ProductUsbMux.java").read_text()
         trust = (ROOT / "android/app/src/main/java/dev/pdalink/prototype/ProductUsbHostTrust.java").read_text()
         debug = (ROOT / "android/app/src/main/java/dev/pdalink/prototype/DebugControlActivity.java").read_text()
         actions = (ROOT / "android/app/src/main/java/dev/pdalink/prototype/ProxyActions.java").read_text()
@@ -463,10 +464,13 @@ class WindowsToolScriptTest(unittest.TestCase):
         self.assertIn("ProductUsbBridge", service)
         self.assertIn("openAccessory(accessory)", bridge)
         self.assertIn("ProductUsbHostTrust.isTrusted", bridge)
-        self.assertIn('"untrusted"', bridge)
-        self.assertIn("Product USB host fingerprint missing", bridge)
-        self.assertIn("device-ready", bridge)
-        self.assertIn("Product USB device-ready sent", bridge)
+        self.assertIn("new ProductUsbMux(", bridge)
+        self.assertIn("mux.serve()", bridge)
+        self.assertIn('control("device-ready",', mux)
+        self.assertIn("hasIdentity && trust.isTrusted(approvalId)", mux)
+        self.assertIn('.put("host_trust", approved ? "trusted" : "untrusted")', mux)
+        self.assertIn("trust.requestApproval(approvalId, hostName)", mux)
+        self.assertIn('error(frame.id, "host approval required", generation)', mux)
         self.assertIn("Trust Product USB host?", activity)
         self.assertIn("ProductUsbHostTrust.shouldPrompt", activity)
         self.assertIn("ProductUsbHostTrust.recordPrompt", activity)
@@ -477,7 +481,7 @@ class WindowsToolScriptTest(unittest.TestCase):
         self.assertIn("Product USB host trusted", bridge)
         self.assertIn("host approval required", service)
         self.assertIn('productUsbStatus = "permission missing"', service)
-        self.assertIn("proxy-pac", bridge)
+        self.assertIn('case "proxy-pac":', mux)
         self.assertIn("ACTION_START_PRODUCT_USB", actions)
         self.assertIn("ACTION_START_PRODUCT_USB.equals(action)", debug)
         self.assertIn("product-usb bridge", wrapper)
@@ -558,9 +562,17 @@ class WindowsToolScriptTest(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('ATTR{idVendor}=="04e8", ATTR{idProduct}=="6860"', result.stdout)
-        self.assertIn('ATTR{idVendor}=="04e8", ATTR{idProduct}=="6864"', result.stdout)
-        self.assertIn('ATTR{idVendor}=="18d1", ATTR{idProduct}=="2d01"', result.stdout)
+        rules = result.stdout.splitlines()
+        self.assertIn(
+            'SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="04e8", '
+            'MODE="0660", GROUP="plugdev", TAG+="uaccess"',
+            rules,
+        )
+        self.assertIn(
+            'SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="18d1", '
+            'ATTR{idProduct}=="2d00|2d01", MODE="0660", GROUP="plugdev", TAG+="uaccess"',
+            rules,
+        )
         self.assertIn("udevadm control --reload-rules", result.stdout)
         self.assertIn("./tools/adb.sh kill-server", result.stdout)
 
@@ -593,7 +605,8 @@ class WindowsToolScriptTest(unittest.TestCase):
             )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('ATTR{idVendor}=="04e8", ATTR{idProduct}=="6864"', result.stdout)
+        self.assertIn('ATTR{idVendor}=="04e8"', result.stdout)
+        self.assertIn('ATTR{idVendor}=="18d1", ATTR{idProduct}=="2d00|2d01"', result.stdout)
         self.assertIn("DRY-RUN skip udevadm control --reload-rules", result.stdout)
 
     def test_rescue_udev_dry_run_refreshes_rules_and_adb_status(self):
