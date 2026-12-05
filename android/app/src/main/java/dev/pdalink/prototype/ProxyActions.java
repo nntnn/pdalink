@@ -1,6 +1,7 @@
 package dev.pdalink.prototype;
 
 final class ProxyActions {
+    static final String ACTION_RESTORE = "dev.pdalink.prototype.RESTORE";
     static final String ACTION_START = "dev.pdalink.prototype.START";
     static final String ACTION_START_USB = "dev.pdalink.prototype.START_USB";
     static final String ACTION_STOP_USB = "dev.pdalink.prototype.STOP_USB";

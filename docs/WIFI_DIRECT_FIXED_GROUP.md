@@ -29,10 +29,23 @@
 Only explicit credential rotation changes an existing valid saved Direct pair.
 App data clearing/uninstall loses it; API <29 cannot pin it. Stop all disables
 reboot recovery until sharing is started again, while retaining credentials.
-Boot recovery occurs after unlock with granted Wi-Fi permissions; user force-stop,
-permission revocation, disabled Wi-Fi and vendor background restrictions can
-prevent it. The only added host permission is RECEIVE_BOOT_COMPLETED (normal,
-not dangerous). No new dangerous permission or tethering API is introduced.
+After the first unlock or an app update, the system broadcast restores saved
+Direct and USB proxy states through the connectedDevice foreground service.
+The proxy and Direct credentials remain in credential-encrypted storage.
+Android can delay boot delivery, and force-stop, background restrictions,
+revoked permissions or disabled Wi-Fi can prevent startup. If Android delivers
+the broadcast but rejects the service start, tapping the resume notification
+can retry when notifications are enabled. USB ADB forwarding and AOA accessory
+permission are managed separately.
+
+Android reports associated group members through WifiP2pManager. It does not
+give an ordinary app failed WPA handshakes or attempts from unassociated
+stations. On an owned fixed-credential group, three minutes without an
+association after the last client drops triggers one recheck and recreation
+with the same credentials if the group is still empty. A successful
+association and a 15-minute cooldown are required before another recreation.
+A normal departure can trigger the same heuristic, and a stall before the
+first observed association cannot trigger it.
 
 Android stores the imported URI privately with backup disabled. The VPN process
 owns the enabled flag. A running foreground VPN retries transient outages;
@@ -50,6 +63,15 @@ apps without a background PdaLink process. Experimental Wintun remains manual
 across client reboot and is not the supported connect-once entry point.
 
 ## Linux registration and recovery
+
+For a registered native Direct group with a fresh matching beacon, repeated
+P2P peer-not-found failures trigger a bounded supplicant Flush/Find, then
+recreation of PdaLink's own NetworkManager profile. Set
+`PDALINK_WIFI_DIRECT_MANAGED_FALLBACK=1` in the Rust daemon's environment to
+also allow a temporary legacy Wi-Fi join to the matching BSSID. That mode
+temporarily uses the managed radio and restores the previous Wi-Fi profile
+on failure, link loss or disconnect. The default keeps the native Direct
+attempts and the home association.
 
 1. Start Wi-Fi Direct in the Android app and open the Connection QR. On the
    laptop, run `./tools/pdalink.sh connection import --camera` to scan it, use

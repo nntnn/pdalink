@@ -43,8 +43,9 @@ public class ProxyService extends Service {
     private static final String TAG = "PdaLinkService";
     private static final String CHANNEL_ID = "pdalink_proxy";
     private static final int NOTIFICATION_ID = 77;
-    private static final String PREFS_NAME = "pdalink_proxy";
-    private static final String PREF_MODE = "mode";
+    static final String PREFS_NAME = "pdalink_proxy";
+    static final String PREF_MODE = "mode";
+    private static final String PREF_USB_PROXY_ENABLED = "usb_proxy_enabled";
     private static final String PREF_WIFI_DIRECT_ENABLED = "wifi_direct_enabled";
     private static final String PREF_LOCAL_HOTSPOT_ENABLED = "local_hotspot_enabled";
     private static final String PREF_WIFI_DIRECT_SSID = "wifi_direct_ssid";
@@ -60,6 +61,8 @@ public class ProxyService extends Service {
     private static final int PRODUCT_USB_REOPEN_LIMIT = 5;
     private static final int MAX_BROADCAST_RECENT_SESSIONS = 20;
     private static final long WIFI_DIRECT_CLIENT_DROP_RECOVERY_DELAY_MS = 45000L;
+    private static final long WIFI_DIRECT_STALL_DELAY_MS = 180000L;
+    private static final long WIFI_DIRECT_STALL_COOLDOWN_MS = 900000L;
     private static final long WIFI_DIRECT_NATIVE_NEGOTIATION_TIMEOUT_MS = 35000L;
     private static final long WIFI_DIRECT_BIND_INITIAL_RETRY_MS = 100L;
     private static final long WIFI_DIRECT_BIND_MAX_RETRY_MS = 2000L;
@@ -67,7 +70,8 @@ public class ProxyService extends Service {
     private static final int WIFI_DIRECT_REMOVAL_POLLS = 12;
 
     private static final long[] WIFI_DIRECT_GROUP_RECOVERY_DELAYS_MS =
-            new long[]{500L, 1500L, 3000L, 6000L};
+            new long[]{500L, 1500L, 3000L, 6000L, 15000L, 30000L};
+    private static final int NORMAL_WIFI_DIRECT_RECOVERY_ATTEMPTS = 4;
 
     private enum Mode {USB, PRODUCT_USB, WIFI_DIRECT, LOCAL_HOTSPOT}
 
@@ -101,7 +105,9 @@ public class ProxyService extends Service {
         }
     };
     private Mode currentMode = Mode.USB;
+    private boolean usbProxyEnabled;
     private boolean wifiDirectEnabled;
+    private boolean restoringSharing;
     private boolean localHotspotEnabled;
     private boolean localHotspotStartAuthorized;
     private boolean localHotspotStartPending;
@@ -129,6 +135,7 @@ public class ProxyService extends Service {
     private Runnable wifiDirectBindRetry;
     private long wifiDirectBindDelayMs = WIFI_DIRECT_BIND_INITIAL_RETRY_MS;
     private int wifiClientRecoveryGeneration;
+    private long wifiLastStallRecovery = -WIFI_DIRECT_STALL_COOLDOWN_MS;
     private Runnable wifiGroupRecovery;
     private int wifiGroupRecoveryAttempt;
     private int wifiNativePeerNegotiationGeneration;
@@ -147,6 +154,9 @@ public class ProxyService extends Service {
         wireGuard.addObserver(wireGuardObserver);
         requestedWifiBand = WifiDirectBand.load(this);
         Mode savedMode = loadSavedMode();
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        usbProxyEnabled = savedUsbEnabled(prefs, savedMode.name());
+        wifiDirectEnabled = savedDirectEnabled(prefs, savedMode.name());
         if (savedMode == Mode.WIFI_DIRECT || savedMode == Mode.LOCAL_HOTSPOT) {
             currentMode = Mode.USB;
             if (savedMode == Mode.WIFI_DIRECT) {
@@ -155,18 +165,14 @@ public class ProxyService extends Service {
             saveMode(Mode.USB);
         } else {
             currentMode = savedMode;
-            wifiDirectEnabled = loadWifiDirectEnabled();
         }
-        productUsbEnabled = currentMode == Mode.PRODUCT_USB;
+        productUsbEnabled = usbProxyEnabled && currentMode == Mode.PRODUCT_USB;
         registerProductUsbDetachReceiver();
         localHotspotEnabled = false;
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .edit()
                 .remove(PREF_LOCAL_HOTSPOT_ENABLED)
                 .apply();
-        if (wifiDirectEnabled && localHotspotEnabled) {
-            setWifiDirectEnabled(false);
-        }
         networkSelector = new NetworkSelector(this, this::status);
         networkSelector.start();
     }
@@ -174,7 +180,11 @@ public class ProxyService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
+        if (ProxyActions.ACTION_RESTORE.equals(action) || intent == null) {
+            return restoreSharing();
+        }
         if (ProxyActions.ACTION_START_WIFI_DIRECT.equals(action)) {
+            restoringSharing = false;
             // The DUMP-protected service can override the band for one test session.
             // Starts without the override always reload the user's saved choice.
             requestedWifiBand = WifiDirectBand.supportsSelection()
@@ -190,7 +200,7 @@ public class ProxyService extends Service {
             cancelWifiDirectClientDropRecovery();
             resetWifiGroupRecovery();
             setWifiDirectEnabled(true);
-            ensureUsbProxyServer();
+            startUsbProxyServer();
             Runnable start = () -> {
                 if (!wifiDirectEnabled) {
                     return;
@@ -221,7 +231,7 @@ public class ProxyService extends Service {
             return START_STICKY;
         }
         if (ProxyActions.ACTION_INVITE_WIFI_DIRECT_PEER.equals(action)) {
-            ensureUsbProxyServer();
+            startUsbProxyServer();
             inviteWifiDirectPeer(
                     intent.getStringExtra(ProxyActions.EXTRA_WIFI_P2P_PEER),
                     intent.getBooleanExtra(
@@ -236,13 +246,14 @@ public class ProxyService extends Service {
             }
             localHotspotStartAuthorized = true;
             setLocalHotspotEnabled(true);
-            ensureUsbProxyServer();
+            startUsbProxyServer();
             prepareLocalHotspot();
             status("Transports " + modeLabel() + " active");
             return START_STICKY;
         }
         if (ProxyActions.ACTION_STOP_USB.equals(action)) {
-            productUsbEnabled = false;
+            setUsbProxyEnabled(false);
+            setPrimaryMode(Mode.USB);
             closeUsbProxyServer();
             closeProductUsbBridge(true);
             if (!wifiDirectEnabled && !localHotspotEnabled) {
@@ -255,6 +266,8 @@ public class ProxyService extends Service {
             return START_STICKY;
         }
         if (ProxyActions.ACTION_STOP.equals(action)) {
+            setUsbProxyEnabled(false);
+            setPrimaryMode(Mode.USB);
             setWifiDirectEnabled(false);
             setLocalHotspotEnabled(false);
             status("Stopping service");
@@ -262,21 +275,21 @@ public class ProxyService extends Service {
             return START_NOT_STICKY;
         }
         if (ProxyActions.ACTION_STOP_WIFI.equals(action)) {
-            ensureUsbProxyServer();
+            startUsbProxyServer();
             stopWifiDirect();
             stopLocalHotspot();
             status("Wi-Fi stopped; USB proxy remains active");
             return START_STICKY;
         }
         if (ProxyActions.ACTION_STOP_WIFI_DIRECT.equals(action)) {
-            ensureUsbProxyServer();
+            startUsbProxyServer();
             stopWifiDirect();
             status("Wi-Fi Direct stopped; USB proxy remains active");
             updateNotification();
             return START_STICKY;
         }
         if (ProxyActions.ACTION_STOP_LOCAL_HOTSPOT.equals(action)) {
-            ensureUsbProxyServer();
+            startUsbProxyServer();
             stopLocalHotspot();
             status("Local Hotspot stopped; USB proxy remains active");
             return START_STICKY;
@@ -284,7 +297,10 @@ public class ProxyService extends Service {
 
         Mode requestedMode = parseMode(action);
         if (ProxyActions.ACTION_REFRESH.equals(action)) {
-            ensureUsbProxyServer();
+            if (usbProxyEnabled || !getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .contains(PREF_USB_PROXY_ENABLED)) {
+                startUsbProxyServer();
+            }
             if (productUsbEnabled) {
                 productUsbReopenAttempts = 0;
                 startProductUsbBridge();
@@ -314,7 +330,7 @@ public class ProxyService extends Service {
             setPrimaryMode(requestedMode);
         }
 
-        ensureUsbProxyServer();
+        startUsbProxyServer();
         if (wifiDirectEnabled) {
             setupWifiP2p();
             createGroup();
@@ -328,6 +344,28 @@ public class ProxyService extends Service {
             startProductUsbBridge();
         }
         status("Transports " + modeLabel() + " active");
+        updateNotification();
+        return START_STICKY;
+    }
+
+    private int restoreSharing() {
+        if (!usbProxyEnabled && !wifiDirectEnabled) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (usbProxyEnabled) {
+            ensureUsbProxyServer();
+        }
+        if (wifiDirectEnabled && !wifiGroupOwned) {
+            restoringSharing = true;
+            setupWifiP2p();
+            createGroup();
+        }
+        if (productUsbEnabled) {
+            startProductUsbBridge();
+        }
+        getSystemService(NotificationManager.class).cancel(SharingRecoveryReceiver.NOTIFICATION_ID);
+        status("Saved sharing restored: " + modeLabel());
         updateNotification();
         return START_STICKY;
     }
@@ -374,6 +412,11 @@ public class ProxyService extends Service {
         }
         currentMode = primaryMode;
         saveMode(primaryMode);
+    }
+
+    private void startUsbProxyServer() {
+        setUsbProxyEnabled(true);
+        ensureUsbProxyServer();
     }
 
     private void ensureUsbProxyServer() {
@@ -1625,8 +1668,10 @@ public class ProxyService extends Service {
     }
 
     private void scheduleWifiGroupRecovery() {
+        int attempts = restoringSharing ? WIFI_DIRECT_GROUP_RECOVERY_DELAYS_MS.length
+                : NORMAL_WIFI_DIRECT_RECOVERY_ATTEMPTS;
         if (!canRecoverWifiGroup() || wifiGroupRecovery != null
-                || wifiGroupRecoveryAttempt >= WIFI_DIRECT_GROUP_RECOVERY_DELAYS_MS.length) {
+                || wifiGroupRecoveryAttempt >= attempts) {
             return;
         }
         wifiGroupRecovery = () -> {
@@ -1771,6 +1816,7 @@ public class ProxyService extends Service {
         boolean nativePeerNegotiated = wifiNativePeerNegotiationAccepted;
         String nativePeerAddress = wifiNativePeerNegotiationAddress;
         wifiGroupOwned = true;
+        restoringSharing = false;
         resetWifiGroupRecovery();
         int previousClientCount = wifiGroupClientCount;
         int currentClientCount =
@@ -1822,13 +1868,53 @@ public class ProxyService extends Service {
     private void scheduleWifiDirectClientDropRecovery() {
         int generation = ++wifiClientRecoveryGeneration;
         mainHandler.postDelayed(() -> {
-            if (generation == wifiClientRecoveryGeneration && wifiDirectEnabled
-                    && !wifiGroupOperationInProgress && wifiGroupOwned) {
-                // Recheck once after the last peer leaves in case the loss broadcast was missed.
-                // An empty group can still accept a returning client.
+            if (waitingForDirectClient(generation)) {
                 requestGroupInfo();
             }
         }, WIFI_DIRECT_CLIENT_DROP_RECOVERY_DELAY_MS);
+        if (WifiDirectBand.supportsSelection() && !wifiNativePeerReconnectEnabled) {
+            mainHandler.postDelayed(() -> confirmWifiDirectStall(generation),
+                    WIFI_DIRECT_STALL_DELAY_MS);
+        }
+    }
+
+    private boolean waitingForDirectClient(int generation) {
+        return generation == wifiClientRecoveryGeneration && wifiDirectEnabled
+                && !wifiGroupOperationInProgress && wifiGroupOwned
+                && wifiGroupClientCount == 0 && wifiP2pAvailable;
+    }
+
+    private void confirmWifiDirectStall(int generation) {
+        if (!waitingForDirectClient(generation) || wifiNativePeerReconnectEnabled
+                || wifiP2pManager == null || wifiP2pChannel == null
+                || android.os.SystemClock.elapsedRealtime() - wifiLastStallRecovery
+                        < WIFI_DIRECT_STALL_COOLDOWN_MS) {
+            return;
+        }
+        WifiP2pManager.Channel channel = wifiP2pChannel;
+        int requestGeneration = wifiP2pRequestGeneration;
+        try {
+            wifiP2pManager.requestGroupInfo(channel, group -> {
+                if (!waitingForDirectClient(generation) || wifiNativePeerReconnectEnabled
+                        || !isCurrentP2pRequest(channel, requestGeneration)) {
+                    return;
+                }
+                if (group == null || !isOwnedWifiGroup(group) || group.getClientList() == null
+                        || !group.getClientList().isEmpty()) {
+                    publishGroupInfo(group);
+                    return;
+                }
+                // Android exposes associated members, but no pre-association WPA failures.
+                // A previously attached client followed by a sustained empty group is our hint.
+                wifiLastStallRecovery = android.os.SystemClock.elapsedRealtime();
+                cancelWifiDirectClientDropRecovery();
+                recreateWifiDirectGroup("Wi-Fi Direct stall heuristic: no clients for 180 seconds"
+                        + " after last departure; recreating saved group once");
+            });
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Wi-Fi Direct stall recheck unavailable: "
+                    + error.getClass().getSimpleName());
+        }
     }
 
     private void cancelWifiDirectClientDropRecovery() {
@@ -2216,9 +2302,22 @@ public class ProxyService extends Service {
                 .apply();
     }
 
-    private boolean loadWifiDirectEnabled() {
-        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                .getBoolean(PREF_WIFI_DIRECT_ENABLED, false);
+    static boolean savedDirectEnabled(SharedPreferences prefs, String mode) {
+        return Mode.WIFI_DIRECT.name().equals(mode)
+                || prefs.getBoolean(PREF_WIFI_DIRECT_ENABLED, false);
+    }
+
+    static boolean savedUsbEnabled(SharedPreferences prefs, String mode) {
+        return prefs.getBoolean(PREF_USB_PROXY_ENABLED,
+                savedDirectEnabled(prefs, mode) || Mode.PRODUCT_USB.name().equals(mode));
+    }
+
+    private void setUsbProxyEnabled(boolean enabled) {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        if (usbProxyEnabled != enabled || !prefs.contains(PREF_USB_PROXY_ENABLED)) {
+            usbProxyEnabled = enabled;
+            prefs.edit().putBoolean(PREF_USB_PROXY_ENABLED, enabled).commit();
+        }
     }
 
     private void setWifiDirectEnabled(boolean enabled) {
