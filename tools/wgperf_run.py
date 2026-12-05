@@ -225,7 +225,7 @@ def capture_run(phone, client, args, path, workload, number, lease):
                     url=args.upload_url if workload == "upload" else args.download_url,
                     bytes=args.bytes, **options)
         client.expect("benchmark_start", 10)
-        result = client.expect("benchmark_result")
+        result = client.expect("benchmark_result", 155)
         emit(event="result", path=path, workload=workload, run=number, result=result)
     finally:
         if top:
@@ -258,9 +258,9 @@ def run(args, phone):
                     raise BenchmarkError("server fingerprint mismatch")
                 emit(event="peer_registered", server_fingerprint=fingerprint)
 
-            for name in args.workload:
-                path, workload = ACTIONS[name]
-                for number in range(1, args.runs + 1):
+            for number in range(1, args.runs + 1):
+                for name in args.workload:
+                    path, workload = ACTIONS[name]
                     success = capture_run(phone, client, args, path, workload, number, lease) and success
             if use_tunnel:
                 client.send(action="status")
