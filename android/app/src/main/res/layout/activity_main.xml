@@ -835,6 +835,14 @@
                             android:textColor="@color/text_secondary"
                             android:textSize="12sp"
                             android:visibility="gone" />
+
+                        <Switch
+                            android:id="@+id/wifi_screen_off_join"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:minHeight="@dimen/touch_target"
+                            android:text="@string/wifi_screen_off_join"
+                            android:textColor="@color/text_primary" />
                     </LinearLayout>
 
                     <Button

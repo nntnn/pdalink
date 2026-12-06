@@ -26,6 +26,7 @@ import android.net.wifi.WpsInfo;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -51,6 +52,8 @@ public class ProxyService extends Service {
     private static final int NOTIFICATION_ID = 77;
     static final String PREFS_NAME = "pdalink_proxy";
     static final String PREF_MODE = "mode";
+    static final String PREF_SCREEN_OFF_JOIN = "wifi_direct_screen_off_join";
+    static final boolean DEFAULT_SCREEN_OFF_JOIN = true;
     private static final String PREF_USB_PROXY_ENABLED = "usb_proxy_enabled";
     private static final String PREF_WIFI_DIRECT_ENABLED = "wifi_direct_enabled";
     private static final String PREF_LOCAL_HOTSPOT_ENABLED = "local_hotspot_enabled";
@@ -68,6 +71,7 @@ public class ProxyService extends Service {
     private static final int MAX_BROADCAST_RECENT_SESSIONS = 20;
     private static final long WIFI_DIRECT_CLIENT_DROP_RECOVERY_DELAY_MS = 45000L;
     private static final long WIFI_DIRECT_STALL_DELAY_MS = 180000L;
+    private static final long WIFI_DIRECT_WAKE_REJOIN_GRACE_MS = 15000L;
     private static final long WIFI_DIRECT_STALL_COOLDOWN_MS = 900000L;
     private static final long WIFI_DIRECT_NATIVE_NEGOTIATION_TIMEOUT_MS = 35000L;
     private static final long WIFI_DIRECT_BIND_INITIAL_RETRY_MS = 100L;
@@ -91,6 +95,16 @@ public class ProxyService extends Service {
     };
     private final Map<String, String> directAddressesByStation = new HashMap<>();
     private volatile String wireGuardOffHint = "";
+    private WifiDirectLocks wifiDirectLocks;
+    private SharedPreferences sharingPrefs;
+    private final SharedPreferences.OnSharedPreferenceChangeListener sharingPreferenceListener =
+            (preferences, key) -> {
+                if (PREF_SCREEN_OFF_JOIN.equals(key)) {
+                    syncWifiDirectLocks();
+                    broadcastSnapshot();
+                    updateNotification();
+                }
+            };
     private WifiP2pManager wifiP2pManager;
     private WifiP2pManager.Channel wifiP2pChannel;
     private int wifiP2pChannelGeneration;
@@ -146,6 +160,7 @@ public class ProxyService extends Service {
     private Runnable wifiDirectBindRetry;
     private long wifiDirectBindDelayMs = WIFI_DIRECT_BIND_INITIAL_RETRY_MS;
     private int wifiClientRecoveryGeneration;
+    private boolean wifiDirectStallDeferred;
     private long wifiLastStallRecovery = -WIFI_DIRECT_STALL_COOLDOWN_MS;
     private Runnable wifiGroupRecovery;
     private int wifiGroupRecoveryAttempt;
@@ -165,9 +180,11 @@ public class ProxyService extends Service {
         wireGuard.addObserver(wireGuardObserver);
         requestedWifiBand = WifiDirectBand.load(this);
         Mode savedMode = loadSavedMode();
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        usbProxyEnabled = savedUsbEnabled(prefs, savedMode.name());
-        wifiDirectEnabled = savedDirectEnabled(prefs, savedMode.name());
+        sharingPrefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        wifiDirectLocks = createWifiDirectLocks();
+        sharingPrefs.registerOnSharedPreferenceChangeListener(sharingPreferenceListener);
+        usbProxyEnabled = savedUsbEnabled(sharingPrefs, savedMode.name());
+        wifiDirectEnabled = savedDirectEnabled(sharingPrefs, savedMode.name());
         if (savedMode == Mode.WIFI_DIRECT || savedMode == Mode.LOCAL_HOTSPOT) {
             currentMode = Mode.USB;
             if (savedMode == Mode.WIFI_DIRECT) {
@@ -384,6 +401,8 @@ public class ProxyService extends Service {
     @Override
     public void onDestroy() {
         LocalHotspotDebugState.clear();
+        sharingPrefs.unregisterOnSharedPreferenceChangeListener(sharingPreferenceListener);
+        wifiDirectLocks.close();
         wifiDirectEnabled = false;
         localHotspotEnabled = false;
         wifiGroupClientCount = 0;
@@ -393,7 +412,7 @@ public class ProxyService extends Service {
         if (wifiP2pManager != null && wifiP2pChannel != null) {
             removeWifiGroupBestEffort();
         }
-        wifiGroupOwned = false;
+        setWifiGroupOwned(false);
         closeLocalHotspotReservation();
         clearWifiReceiver();
         wireGuard.removeObserver(wireGuardObserver);
@@ -615,7 +634,15 @@ public class ProxyService extends Service {
             @Override
             public void onReceive(Context context, Intent intent) {
                 String action = intent.getAction();
-                if (WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION.equals(action)) {
+                if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                    if (wifiDirectStallDeferred) {
+                        wifiDirectStallDeferred = false;
+                        int generation = wifiClientRecoveryGeneration;
+                        // Give clients time to associate normally after waking.
+                        mainHandler.postDelayed(() -> confirmWifiDirectStall(generation),
+                                WIFI_DIRECT_WAKE_REJOIN_GRACE_MS);
+                    }
+                } else if (WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION.equals(action)) {
                     handleWifiP2pState(intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1));
                 } else if (WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION.equals(action)
                         || WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION.equals(action)) {
@@ -627,6 +654,7 @@ public class ProxyService extends Service {
             }
         };
         IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_SCREEN_ON);
         filter.addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION);
         filter.addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION);
         filter.addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION);
@@ -706,7 +734,7 @@ public class ProxyService extends Service {
                             @Override
                             public void onSuccess() {
                                 wifiGroupOperationInProgress = false;
-                                wifiGroupOwned = false;
+                                setWifiGroupOwned(false);
                                 wifiGroupCreationAccepted = false;
                                 clearGroupInfo();
                                 status("Current group removed for native peer negotiation");
@@ -946,7 +974,7 @@ public class ProxyService extends Service {
         if (!wifiGroupOwned || wifiP2pManager == null || wifiP2pChannel == null) {
             return;
         }
-        wifiGroupOwned = false;
+        setWifiGroupOwned(false);
         wifiGroupCreationAccepted = false;
         clearNativePeerNegotiationAcceptance();
         try {
@@ -964,7 +992,7 @@ public class ProxyService extends Service {
         cancelWifiDirectClientDropRecovery();
         wifiGroupOperationInProgress = false;
         removeWifiGroupBestEffort();
-        wifiGroupOwned = false;
+        setWifiGroupOwned(false);
         wifiGroupCreationAccepted = false;
         clearNativePeerNegotiationAcceptance();
         clearWifiReceiver();
@@ -1055,7 +1083,7 @@ public class ProxyService extends Service {
     private void finishWifiDirectCleanupForLocalHotspot() {
         setWifiDirectEnabled(false);
         wifiGroupOperationInProgress = false;
-        wifiGroupOwned = false;
+        setWifiGroupOwned(false);
         wifiGroupCreationAccepted = false;
         clearNativePeerNegotiationAcceptance();
         clearWifiReceiver();
@@ -1171,7 +1199,7 @@ public class ProxyService extends Service {
         groupInterface = "discovering";
         groupFrequencyMhz = 0;
         wifiGroupClientCount = -1;
-        wifiGroupOwned = false;
+        setWifiGroupOwned(false);
         status("Local Hotspot SSID: " + groupSsid);
         status("Local Hotspot password: available in app summary");
         status("Local Hotspot security: " + wifiSecurity);
@@ -1550,7 +1578,7 @@ public class ProxyService extends Service {
             }
             return;
         }
-        wifiGroupOwned = true;
+        setWifiGroupOwned(true);
         if (startupWifiGroupCheckPending) {
             recreateWifiDirectGroup("Removing leftover PdaLink Wi-Fi Direct group");
             return;
@@ -1569,6 +1597,7 @@ public class ProxyService extends Service {
         if (wifiGroupOperationInProgress) {
             return;
         }
+        cancelWifiDirectClientDropRecovery();
         closeWifiProxyServer();
         clearGroupInfo();
         wifiGroupOperationInProgress = true;
@@ -1580,7 +1609,7 @@ public class ProxyService extends Service {
                 @Override
                 public void onSuccess() {
                     if (isCurrentP2pRequest(channel, generation)) {
-                        wifiGroupOwned = false;
+                        setWifiGroupOwned(false);
                         wifiGroupCreationAccepted = false;
                         waitForWifiGroupRemoval(channel, generation, WIFI_DIRECT_REMOVAL_POLLS);
                     }
@@ -1643,7 +1672,7 @@ public class ProxyService extends Service {
         if (!startupWifiGroupCheckPending) {
             requestGroupInfo();
         } else {
-            wifiGroupOwned = false;
+            setWifiGroupOwned(false);
             if (!wifiDirectEnabled && !localHotspotEnabled) {
                 clearWifiReceiver();
             } else {
@@ -1841,7 +1870,7 @@ public class ProxyService extends Service {
     private void clearLostWifiGroup() {
         boolean groupWasOwned = wifiGroupOwned;
         closeWifiProxyServer();
-        wifiGroupOwned = false;
+        setWifiGroupOwned(false);
         wifiGroupCreationAccepted = false;
         cancelWifiDirectClientDropRecovery();
         clearGroupInfo();
@@ -1874,7 +1903,7 @@ public class ProxyService extends Service {
     private void acceptOwnedWifiGroup(WifiP2pGroup group) {
         boolean nativePeerNegotiated = wifiNativePeerNegotiationAccepted;
         String nativePeerAddress = wifiNativePeerNegotiationAddress;
-        wifiGroupOwned = true;
+        setWifiGroupOwned(true);
         restoringSharing = false;
         resetWifiGroupRecovery();
         int previousClientCount = wifiGroupClientCount;
@@ -1947,7 +1976,8 @@ public class ProxyService extends Service {
         if (!waitingForDirectClient(generation) || wifiNativePeerReconnectEnabled
                 || wifiP2pManager == null || wifiP2pChannel == null
                 || android.os.SystemClock.elapsedRealtime() - wifiLastStallRecovery
-                        < WIFI_DIRECT_STALL_COOLDOWN_MS) {
+                        < WIFI_DIRECT_STALL_COOLDOWN_MS
+                || deferWifiDirectStallWhileAsleep()) {
             return;
         }
         WifiP2pManager.Channel channel = wifiP2pChannel;
@@ -1963,10 +1993,13 @@ public class ProxyService extends Service {
                     publishGroupInfo(group);
                     return;
                 }
+                // The screen may have turned off while the group info request was pending.
+                if (deferWifiDirectStallWhileAsleep()) {
+                    return;
+                }
                 // Android exposes associated members, but no pre-association WPA failures.
                 // A previously attached client followed by a sustained empty group is our hint.
                 wifiLastStallRecovery = android.os.SystemClock.elapsedRealtime();
-                cancelWifiDirectClientDropRecovery();
                 recreateWifiDirectGroup("Wi-Fi Direct stall heuristic: no clients for 180 seconds"
                         + " after last departure; recreating saved group once");
             });
@@ -1976,13 +2009,23 @@ public class ProxyService extends Service {
         }
     }
 
+    private boolean deferWifiDirectStallWhileAsleep() {
+        if (getSystemService(PowerManager.class).isInteractive()) {
+            return false;
+        }
+        wifiDirectStallDeferred = true;
+        Log.i(TAG, "Wi-Fi Direct stall check deferred until screen on");
+        return true;
+    }
+
     private void cancelWifiDirectClientDropRecovery() {
         wifiClientRecoveryGeneration++;
+        wifiDirectStallDeferred = false;
     }
 
     private void rejectUnownedWifiGroup() {
         closeWifiProxyServer();
-        wifiGroupOwned = false;
+        setWifiGroupOwned(false);
         wifiGroupCreationAccepted = false;
         clearNativePeerNegotiationAcceptance();
         clearGroupInfo();
@@ -2079,6 +2122,9 @@ public class ProxyService extends Service {
             text += " · " + getString(R.string.wireguard_notification,
                     vpn.peers.size(), android.text.format.Formatter.formatShortFileSize(this, vpn.traffic));
         }
+        if (wifiDirectEnabled) {
+            text += "\n" + wifiDirectLockStatus();
+        }
         return wireGuardOffHint.isEmpty() ? text : wireGuardOffHint + "\n" + text;
     }
 
@@ -2154,6 +2200,7 @@ public class ProxyService extends Service {
         intent.putExtra(ProxyActions.EXTRA_GROUP_PASSPHRASE, groupPassphrase);
         intent.putExtra(ProxyActions.EXTRA_GROUP_INTERFACE, groupInterface);
         intent.putExtra(ProxyActions.EXTRA_WIFI_GROUP_OWNED, wifiGroupOwned);
+        intent.putExtra(ProxyActions.EXTRA_WIFI_DIRECT_LOCK_STATUS, wifiDirectLockStatus());
         intent.putExtra(ProxyActions.EXTRA_WIFI_GROUP_CLIENT_COUNT, wifiGroupClientCount);
         intent.putExtra(
                 ProxyActions.EXTRA_WIFI_GROUP_CLIENT_ADDRESS,
@@ -2403,8 +2450,75 @@ public class ProxyService extends Service {
         }
     }
 
+    @SuppressWarnings("deprecation")
+    private WifiDirectLocks createWifiDirectLocks() {
+        WifiManager manager = getApplicationContext().getSystemService(WifiManager.class);
+        return new WifiDirectLocks(
+                wifiLock(manager, WifiManager.WIFI_MODE_FULL_HIGH_PERF, "PdaLink:DirectHighPerf"),
+                Build.VERSION.SDK_INT >= 29
+                        ? wifiLock(manager, WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
+                                "PdaLink:DirectLowLatency")
+                        : null);
+    }
+
+    private static WifiDirectLocks.Lock wifiLock(WifiManager manager, int mode, String tag) {
+        if (manager == null) {
+            return null;
+        }
+        return new WifiDirectLocks.Lock() {
+            private WifiManager.WifiLock lock;
+
+            @Override
+            public void setHeld(boolean held) {
+                try {
+                    if (held && lock == null) {
+                        lock = manager.createWifiLock(mode, tag);
+                        lock.setReferenceCounted(false);
+                    }
+                    if (held && !isHeld()) {
+                        lock.acquire();
+                    } else if (!held && isHeld()) {
+                        lock.release();
+                    }
+                } catch (RuntimeException error) {
+                    Log.w(TAG, tag + " update failed: " + error.getClass().getSimpleName());
+                }
+            }
+
+            @Override
+            public boolean isHeld() {
+                return lock != null && lock.isHeld();
+            }
+        };
+    }
+
+    private boolean screenOffJoinEnabled() {
+        return sharingPrefs.getBoolean(PREF_SCREEN_OFF_JOIN, DEFAULT_SCREEN_OFF_JOIN);
+    }
+
+    private void syncWifiDirectLocks() {
+        wifiDirectLocks.update(wifiDirectEnabled && wifiGroupOwned, screenOffJoinEnabled());
+    }
+
+    private String wifiDirectLockStatus() {
+        return getString(R.string.detail_wifi_direct_locks,
+                getString(screenOffJoinEnabled() ? R.string.wifi_lock_on : R.string.wifi_lock_off),
+                getString(wifiDirectLocks.isHighPerfHeld() ? R.string.wifi_lock_held
+                        : R.string.wifi_lock_not_held),
+                getString(wifiDirectLocks.isLowLatencyHeld() ? R.string.wifi_lock_held
+                        : R.string.wifi_lock_not_held));
+    }
+
+    private void setWifiGroupOwned(boolean owned) {
+        if (wifiGroupOwned != owned) {
+            wifiGroupOwned = owned;
+            syncWifiDirectLocks();
+        }
+    }
+
     private void setWifiDirectEnabled(boolean enabled) {
         wifiDirectEnabled = enabled;
+        syncWifiDirectLocks();
         if (!enabled) {
             resetWifiGroupRecovery();
         }

@@ -30,6 +30,7 @@ final class ProxyActions {
     static final String EXTRA_GROUP_SSID = "group_ssid";
     static final String EXTRA_GROUP_PASSPHRASE = "group_passphrase";
     static final String EXTRA_GROUP_INTERFACE = "group_interface";
+    static final String EXTRA_WIFI_DIRECT_LOCK_STATUS = "wifi_direct_lock_status";
     static final String EXTRA_WIFI_GROUP_OWNED = "wifi_direct_group_owned";
     static final String EXTRA_WIFI_GROUP_CLIENT_COUNT = "wifi_direct_group_client_count";
     static final String EXTRA_WIFI_GROUP_CLIENT_ADDRESS =

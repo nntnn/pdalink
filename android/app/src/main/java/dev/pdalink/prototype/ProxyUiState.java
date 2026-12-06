@@ -19,6 +19,7 @@ final class ProxyUiState {
     final String iface;
     final String wifiTransport;
     final String wifiSecurity;
+    final String wifiDirectLockStatus;
     final boolean wifiGroupOwned;
     final int wifiGroupClientCount;
     final String wifiGroupClientAddress;
@@ -43,6 +44,7 @@ final class ProxyUiState {
         iface = valueOrDefault(builder.iface, "");
         wifiTransport = valueOrDefault(builder.wifiTransport, "Wi-Fi");
         wifiSecurity = valueOrDefault(builder.wifiSecurity, "not active");
+        wifiDirectLockStatus = valueOrDefault(builder.wifiDirectLockStatus, "");
         wifiGroupOwned = builder.wifiGroupOwned;
         wifiGroupClientCount = Math.max(0, builder.wifiGroupClientCount);
         wifiGroupClientAddress = valueOrDefault(builder.wifiGroupClientAddress, "");
@@ -168,6 +170,7 @@ final class ProxyUiState {
         private String iface;
         private String wifiTransport;
         private String wifiSecurity;
+        private String wifiDirectLockStatus = "";
         private boolean wifiGroupOwned;
         private int wifiGroupClientCount;
         private String wifiGroupClientAddress;
@@ -191,6 +194,7 @@ final class ProxyUiState {
         Builder iface(String value) { iface = value; return this; }
         Builder wifiTransport(String value) { wifiTransport = value; return this; }
         Builder wifiSecurity(String value) { wifiSecurity = value; return this; }
+        Builder wifiDirectLockStatus(String value) { wifiDirectLockStatus = value; return this; }
         Builder wifiGroupOwned(boolean value) { wifiGroupOwned = value; return this; }
         Builder wifiGroupClientCount(int value) { wifiGroupClientCount = value; return this; }
         Builder wifiGroupClientAddress(String value) {

@@ -180,4 +180,10 @@
     <string name="detail_wifi_target">Wi-Fi target: %1$s</string>
     <string name="detail_last_request">Last request: %1$s</string>
     <string name="detail_last_error">Last error: %1$s</string>
+    <string name="wifi_screen_off_join">화면 꺼짐 중에도 새 기기 연결 허용</string>
+    <string name="detail_wifi_direct_locks">Wi-Fi 잠금 (%1$s) · 고성능 %2$s · 저지연 %3$s</string>
+    <string name="wifi_lock_on">설정 켜짐</string>
+    <string name="wifi_lock_off">설정 꺼짐</string>
+    <string name="wifi_lock_held">보유</string>
+    <string name="wifi_lock_not_held">미보유</string>
 </resources>

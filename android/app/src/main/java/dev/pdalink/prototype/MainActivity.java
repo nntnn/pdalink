@@ -11,6 +11,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
@@ -36,6 +37,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -335,6 +337,13 @@ public class MainActivity extends Activity {
         wifiBandContainer = findViewById(R.id.wifi_band_container);
 
         configureBandControls();
+        Switch screenOffJoin = findViewById(R.id.wifi_screen_off_join);
+        SharedPreferences sharingPrefs =
+                getSharedPreferences(ProxyService.PREFS_NAME, MODE_PRIVATE);
+        screenOffJoin.setChecked(sharingPrefs.getBoolean(ProxyService.PREF_SCREEN_OFF_JOIN,
+                ProxyService.DEFAULT_SCREEN_OFF_JOIN));
+        screenOffJoin.setOnCheckedChangeListener((button, enabled) ->
+                sharingPrefs.edit().putBoolean(ProxyService.PREF_SCREEN_OFF_JOIN, enabled).apply());
         configureSelectionControls();
         configureNavigation();
         configureActions();
@@ -1152,6 +1161,7 @@ public class MainActivity extends Activity {
                 .iface(intent.getStringExtra(ProxyActions.EXTRA_GROUP_INTERFACE))
                 .wifiTransport(intent.getStringExtra(ProxyActions.EXTRA_WIFI_TRANSPORT))
                 .wifiSecurity(intent.getStringExtra(ProxyActions.EXTRA_WIFI_SECURITY))
+                .wifiDirectLockStatus(intent.getStringExtra(ProxyActions.EXTRA_WIFI_DIRECT_LOCK_STATUS))
                 .wifiGroupOwned(intent.getBooleanExtra(ProxyActions.EXTRA_WIFI_GROUP_OWNED, false))
                 .wifiGroupClientCount(intent.getIntExtra(ProxyActions.EXTRA_WIFI_GROUP_CLIENT_COUNT, 0))
                 .wifiGroupClientAddress(
@@ -1515,6 +1525,9 @@ public class MainActivity extends Activity {
         appendDetail(details, getString(R.string.detail_product_usb, state.productUsbStatus));
         appendDetail(details, getString(R.string.detail_wifi_network, network));
         appendDetail(details, getString(R.string.detail_wifi_band, band));
+        if (!state.wifiDirectLockStatus.isEmpty()) {
+            appendDetail(details, state.wifiDirectLockStatus);
+        }
         appendDetail(details, getString(R.string.detail_usb_target, state.usbTarget));
         appendDetail(details, getString(R.string.detail_wifi_target, state.wifiTarget));
         appendDetail(details, getString(R.string.detail_last_request, state.lastRequest));
