@@ -35,6 +35,7 @@ async fn return_pac(listener: &TcpListener, endpoint: ProxyEndpoint, allowed: bo
     let (mut connection, _) = listener.accept().await.unwrap();
     let request = request_head(&mut connection).await;
     assert!(request.starts_with("GET /proxy.pac HTTP/1.1\r\n"));
+    assert!(request.contains("\r\nUser-Agent: PdaLink/"));
     assert!(request.contains(&format!("Host: {endpoint}")));
     let body = if allowed {
         format!(
@@ -89,6 +90,7 @@ async fn local_tunnel(status: u16) -> (ProxyEndpoint, RootCertStore, JoinHandle<
             let (mut connection, _) = listener.accept().await.unwrap();
             let request = request_head(&mut connection).await;
             assert!(request.starts_with("CONNECT origin.test:443 HTTP/1.1\r\n"));
+            assert!(request.contains("\r\nUser-Agent: PdaLink/"));
             let mut upstream = TcpStream::connect(origin_addr).await.unwrap();
             connection
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")

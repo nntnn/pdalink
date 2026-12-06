@@ -13,6 +13,7 @@ use url::{Host, Url};
 
 use crate::{CheckState, ConnectionState, ProxyEndpoint};
 
+const CLIENT_USER_AGENT: &str = concat!("PdaLink/", env!("CARGO_PKG_VERSION"));
 pub const DEFAULT_PROBE_TARGET: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 const PAC_BODY_LIMIT: usize = 4096;
 const RESPONSE_LIMIT: usize = 16_384;
@@ -154,7 +155,10 @@ impl HttpsProbe {
         interface: Option<&str>,
     ) -> Result<u16, ProbeError> {
         let mut socket = connect_socket(endpoint, interface).await?;
-        let connect = format!("CONNECT {0} HTTP/1.1\r\nHost: {0}\r\n\r\n", self.authority);
+        let connect = format!(
+            "CONNECT {0} HTTP/1.1\r\nHost: {0}\r\nUser-Agent: {CLIENT_USER_AGENT}\r\n\r\n",
+            self.authority
+        );
         socket.write_all(connect.as_bytes()).await?;
         let mut reader = BufReader::new(socket);
         let status = final_status(&mut reader).await?;
@@ -276,8 +280,9 @@ async fn fetch_pac_inner(
     interface: Option<&str>,
 ) -> Result<String, ProbeError> {
     let mut socket = connect_socket(endpoint, interface).await?;
-    let request =
-        format!("GET /proxy.pac HTTP/1.1\r\nHost: {endpoint}\r\nConnection: close\r\n\r\n");
+    let request = format!(
+        "GET /proxy.pac HTTP/1.1\r\nHost: {endpoint}\r\nUser-Agent: {CLIENT_USER_AGENT}\r\nConnection: close\r\n\r\n"
+    );
     socket.write_all(request.as_bytes()).await?;
     let mut response = Vec::new();
     socket
