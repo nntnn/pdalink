@@ -26,6 +26,7 @@ import android.net.wifi.WpsInfo;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.security.SecureRandom;
@@ -36,8 +37,13 @@ import java.net.SocketException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 public class ProxyService extends Service {
     private static final String TAG = "PdaLinkService";
@@ -79,7 +85,12 @@ public class ProxyService extends Service {
     private volatile HttpProxyServer wifiProxyServer;
     private NetworkSelector networkSelector;
     private WireGuardServer wireGuard;
-    private final Runnable wireGuardObserver = this::updateNotification;
+    private final Runnable wireGuardObserver = () -> {
+        refreshWireGuardOffHint();
+        updateNotification();
+    };
+    private final Map<String, String> directAddressesByStation = new HashMap<>();
+    private volatile String wireGuardOffHint = "";
     private WifiP2pManager wifiP2pManager;
     private WifiP2pManager.Channel wifiP2pChannel;
     private int wifiP2pChannelGeneration;
@@ -386,6 +397,7 @@ public class ProxyService extends Service {
         closeLocalHotspotReservation();
         clearWifiReceiver();
         wireGuard.removeObserver(wireGuardObserver);
+        wireGuardOffHint = "";
         closeWifiProxyServer();
         closeUsbProxyServer();
         unregisterReceiver(productUsbDetachReceiver);
@@ -561,6 +573,8 @@ public class ProxyService extends Service {
         if (server != null) {
             server.close();
         }
+        directAddressesByStation.clear();
+        refreshWireGuardOffHint();
     }
 
     private void setupWifiP2p() {
@@ -1758,6 +1772,7 @@ public class ProxyService extends Service {
             return;
         }
         ensureWifiDirectProxyServer();
+        noteWireGuardHintDepartures(group);
         String summary = groupSsid + "|" + groupInterface + "|" + groupFrequencyMhz + "|"
                 + wifiGroupClientCount + "|" + wifiGroupClientAddress + "|" + wifiTarget();
         if (summary.equals(lastGroupInfoSummary)) {
@@ -1777,6 +1792,50 @@ public class ProxyService extends Service {
                 : wifiGroupClientAddress));
         status("Wi-Fi Direct proxy target: " + wifiTarget());
         updateNotification();
+    }
+
+    private void noteWireGuardHintDepartures(WifiP2pGroup group) {
+        HttpProxyServer server = wifiProxyServer;
+        if (server == null || server.wireGuardOffHint == null || group.getClientList() == null) {
+            return;
+        }
+        if (group.getClientList().isEmpty() && !directAddressesByStation.isEmpty()) {
+            server.wireGuardOffHint.clear();
+            directAddressesByStation.clear();
+            refreshWireGuardOffHint();
+        } else if (Build.VERSION.SDK_INT >= 35) {
+            noteWireGuardHintDeparturesApi35(group, server.wireGuardOffHint);
+        }
+    }
+
+    @TargetApi(35)
+    private void noteWireGuardHintDeparturesApi35(WifiP2pGroup group, WireGuardOffHint tracker) {
+        Set<String> stations = new HashSet<>();
+        for (WifiP2pDevice device : group.getClientList()) {
+            if (device.deviceAddress == null || device.deviceAddress.isEmpty()
+                    || "02:00:00:00:00:00".equals(device.deviceAddress)) {
+                continue;
+            }
+            stations.add(device.deviceAddress);
+            InetAddress ip = device.getIpAddress();
+            if (ip instanceof Inet4Address) {
+                directAddressesByStation.put(device.deviceAddress, ip.getHostAddress());
+            }
+        }
+        Set<String> departed = new HashSet<>();
+        Iterator<Map.Entry<String, String>> knownStations = directAddressesByStation.entrySet().iterator();
+        while (knownStations.hasNext()) {
+            Map.Entry<String, String> station = knownStations.next();
+            if (!stations.contains(station.getKey())) {
+                departed.add(station.getValue());
+                knownStations.remove();
+            }
+        }
+        departed.removeAll(directAddressesByStation.values());
+        if (!departed.isEmpty()) {
+            tracker.forget(departed);
+            refreshWireGuardOffHint();
+        }
     }
 
     private void clearLostWifiGroup() {
@@ -1993,6 +2052,26 @@ public class ProxyService extends Service {
         mainHandler.post(notificationUpdate);
     }
 
+    // Called on main via the WireGuard stats observer and on group changes.
+    private void refreshWireGuardOffHint() {
+        HttpProxyServer server = wifiProxyServer;
+        WireGuardServer.Snapshot vpn = wireGuard.snapshot();
+        List<String> lines = new ArrayList<>();
+        if (server != null && server.wireGuardOffHint != null
+                && vpn.status == WireGuardServer.Status.READY) {
+            for (String ip : server.wireGuardOffHint.warnedClients(SystemClock.elapsedRealtime(),
+                    !vpn.peers.isEmpty(), vpn.recentHandshakeEndpoints)) {
+                lines.add(getString(R.string.wireguard_off_hint, ip));
+            }
+        }
+        String hint = android.text.TextUtils.join("\n", lines);
+        if (!wireGuardOffHint.equals(hint)) {
+            wireGuardOffHint = hint;
+            broadcastSnapshot();
+            updateNotification();
+        }
+    }
+
     private String buildNotificationText() {
         String text = modeLabel() + ": " + proxySummary() + " egress " + egressSummary();
         WireGuardServer.Snapshot vpn = wireGuard.snapshot();
@@ -2000,7 +2079,7 @@ public class ProxyService extends Service {
             text += " · " + getString(R.string.wireguard_notification,
                     vpn.peers.size(), android.text.format.Formatter.formatShortFileSize(this, vpn.traffic));
         }
-        return text;
+        return wireGuardOffHint.isEmpty() ? text : wireGuardOffHint + "\n" + text;
     }
 
     private String egressSummary() {
@@ -2065,6 +2144,7 @@ public class ProxyService extends Service {
 
     private void putSnapshotExtras(Intent intent) {
         intent.putExtra(ProxyActions.EXTRA_MODE, modeLabel());
+        intent.putExtra(ProxyActions.EXTRA_WIREGUARD_OFF_HINT, wireGuardOffHint);
         intent.putExtra(ProxyActions.EXTRA_PROXY_STATUS, proxySummary());
         intent.putExtra(ProxyActions.EXTRA_PROXY_PORT, usbProxyPort());
         intent.putExtra(ProxyActions.EXTRA_USB_PROXY_STATUS, usbProxySummary());

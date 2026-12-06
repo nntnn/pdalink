@@ -1,6 +1,7 @@
 package dev.pdalink.prototype;
 
 import android.content.Context;
+import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.OsConstants;
 import android.util.Log;
@@ -89,6 +90,7 @@ final class HttpProxyServer implements Closeable {
     private final SocketFactory socketFactory;
     private final StatusSink statusSink;
     private final SessionSink sessionSink;
+    final WireGuardOffHint wireGuardOffHint;
     private final ProxySessionStore sessionStore = new ProxySessionStore(MAX_RECENT_SESSIONS);
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final Set<Socket> activeSockets = Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -133,6 +135,8 @@ final class HttpProxyServer implements Closeable {
         this.socketFactory = socketFactory;
         this.statusSink = statusSink;
         this.sessionSink = sessionSink;
+        wireGuardOffHint = ProxyActions.MODE_WIFI_DIRECT.equals(this.transport)
+                ? new WireGuardOffHint() : null;
     }
 
     synchronized StartResult start() {
@@ -304,6 +308,12 @@ final class HttpProxyServer implements Closeable {
                 }
                 sessionStore.updateRequest(session, request.method, requestDestination(request));
                 boolean pacRequest = isPacRequest(request);
+                boolean connect = "CONNECT".equalsIgnoreCase(request.method);
+                boolean proxyRequest = connect || isHttpProxyTarget(request.target);
+                if (wireGuardOffHint != null && (pacRequest || proxyRequest)) {
+                    wireGuardOffHint.record(address, pacRequest, headerValue(request, "user-agent"),
+                            SystemClock.elapsedRealtime());
+                }
                 if (pacRequest) {
                     sessionStore.excludeFromHistory(session);
                 } else {
@@ -311,11 +321,11 @@ final class HttpProxyServer implements Closeable {
                     sessionPublished = true;
                 }
                 lastRequest = request.method + " " + request.target;
-                if ("CONNECT".equalsIgnoreCase(request.method)) {
+                if (connect) {
                     handleConnect(client, request, input, output, session);
-                } else if (isPacRequest(request)) {
+                } else if (pacRequest) {
                     writePac(output, !"HEAD".equalsIgnoreCase(request.method), request);
-                } else if (isHttpProxyTarget(request.target)) {
+                } else if (proxyRequest) {
                     handleHttp(request, input, output, session);
                 } else {
                     writeResponse(output, 400, "Bad Request", "Unsupported proxy request target\n");

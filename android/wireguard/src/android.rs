@@ -157,9 +157,10 @@ extern "system" fn Java_dev_pdalink_prototype_WireGuardNative_addTestPeer(
     ) else {
         return JNI_FALSE;
     };
-    if bytes.try_into().is_ok_and(|key| {
-        running.add_test_peer(suffix, key, std::time::Duration::from_millis(ttl))
-    }) {
+    if bytes
+        .try_into()
+        .is_ok_and(|key| running.add_test_peer(suffix, key, std::time::Duration::from_millis(ttl)))
+    {
         JNI_TRUE
     } else {
         JNI_FALSE
@@ -194,11 +195,20 @@ extern "system" fn Java_dev_pdalink_prototype_WireGuardNative_peerStats(
         return ptr::null_mut();
     };
     let stats = running.peer_stats(suffix);
-    let Ok(reply) = env.new_long_array(3) else {
+    let Ok(reply) = env.new_long_array(5) else {
         return ptr::null_mut();
     };
-    let values = [stats.handshake_millis, stats.rx_bytes, stats.tx_bytes]
+    let [handshake, received, sent] = [stats.handshake_millis, stats.rx_bytes, stats.tx_bytes]
         .map(|n| n.min(i64::MAX as u64) as i64);
+    // The Android listener binds an IPv4 Direct address.
+    let endpoint = match stats.endpoint_ip {
+        Some(std::net::IpAddr::V4(ip)) => i64::from(u32::from(ip)),
+        _ => 0,
+    };
+    let age = stats
+        .handshake_age
+        .map_or(-1, |age| age.as_millis().min(i64::MAX as u128) as i64);
+    let values = [handshake, received, sent, endpoint, age];
     if env.set_long_array_region(&reply, 0, &values).is_err() {
         return ptr::null_mut();
     }

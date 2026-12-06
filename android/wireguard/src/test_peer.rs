@@ -17,7 +17,10 @@ fn now() -> Option<Clock> {
         return None;
     }
     let timespec = unsafe { timespec.assume_init() };
-    Some(Duration::new(timespec.tv_sec as u64, timespec.tv_nsec as u32))
+    Some(Duration::new(
+        timespec.tv_sec as u64,
+        timespec.tv_nsec as u32,
+    ))
 }
 
 pub struct TestPeer {

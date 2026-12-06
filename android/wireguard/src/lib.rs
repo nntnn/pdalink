@@ -15,7 +15,7 @@ mod tests;
 use boringtun::x25519::StaticSecret;
 use std::{
     io,
-    net::{SocketAddr, UdpSocket},
+    net::{IpAddr, SocketAddr, UdpSocket},
     sync::{Arc, mpsc},
     thread,
     time::Duration,
@@ -32,6 +32,8 @@ type DnsResolver = Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
 #[derive(Clone, Copy, Default)]
 pub struct PeerStats {
     pub handshake_millis: u64,
+    pub handshake_age: Option<Duration>,
+    pub endpoint_ip: Option<IpAddr>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
 }

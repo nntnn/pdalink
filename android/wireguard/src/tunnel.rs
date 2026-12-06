@@ -24,6 +24,7 @@ struct Peer {
     key: PublicKey,
     tunnel: Tunn,
     endpoint: Option<SocketAddr>,
+    last_handshake: Option<Instant>,
     stats: PeerStats,
 }
 
@@ -94,6 +95,7 @@ impl Peers {
                 key,
                 tunnel,
                 endpoint: None,
+                last_handshake: None,
                 stats: PeerStats::default(),
             },
         );
@@ -172,6 +174,7 @@ impl Peers {
                     || (ciphertext.first() == Some(&2) && packet.first() == Some(&4))
                 {
                     peer.stats.handshake_millis = unix_millis();
+                    peer.last_handshake = Some(Instant::now());
                     peer.update_endpoint(from, send);
                     flush = true;
                 }
@@ -346,7 +349,11 @@ pub async fn run(
                     let _ = reply.send(owned);
                 }
                 Some(Command::Stats(suffix, reply)) => {
-                    let stats = peers.peers.get(&suffix).map_or_else(PeerStats::default, |peer| peer.stats);
+                    let stats = peers.peers.get(&suffix).map_or_else(PeerStats::default, |peer| PeerStats {
+                        handshake_age: peer.last_handshake.map(|time| time.elapsed()),
+                        endpoint_ip: peer.endpoint.map(|endpoint| endpoint.ip()),
+                        ..peer.stats
+                    });
                     let _ = reply.send(stats);
                 }
                 #[cfg(target_os = "android")]

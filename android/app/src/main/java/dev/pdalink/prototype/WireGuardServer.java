@@ -14,8 +14,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -52,11 +54,13 @@ final class WireGuardServer {
         final Status status;
         final List<PeerInfo> peers;
         final long traffic;
+        final Set<String> recentHandshakeEndpoints;
 
-        Snapshot(Status status, List<PeerInfo> peers, long traffic) {
+        Snapshot(Status status, List<PeerInfo> peers, long traffic, Set<String> recentHandshakeEndpoints) {
             this.status = status;
             this.peers = Collections.unmodifiableList(peers);
             this.traffic = traffic;
+            this.recentHandshakeEndpoints = Collections.unmodifiableSet(recentHandshakeEndpoints);
         }
     }
 
@@ -80,10 +84,12 @@ final class WireGuardServer {
             task -> new Thread(task, "pdalink-wireguard-control"));
 
     private String requestedEndpoint = ""; // Main thread only.
-    private volatile Snapshot snapshot = new Snapshot(Status.STOPPED, Collections.emptyList(), 0);
+    private volatile Snapshot snapshot = new Snapshot(Status.STOPPED,
+            Collections.emptyList(), 0, Collections.emptySet());
 
     // Remaining mutable state belongs to the worker.
     private final Map<String, long[]> lastStats = new HashMap<>();
+    private final Map<String, String> recentHandshakeEndpoints = new HashMap<>();
     private WireGuardStore store;
     private String endpoint = "";
     private String serverPublicKey;
@@ -184,9 +190,8 @@ final class WireGuardServer {
 
     private void tick() {
         try {
-            if (collectStats()) {
-                publish(Status.READY);
-            }
+            collectStats();
+            publish(Status.READY);
             if (SystemClock.elapsedRealtime() - lastSave >= SAVE_INTERVAL_MS) {
                 flushStats();
             }
@@ -196,12 +201,18 @@ final class WireGuardServer {
         }
     }
 
-    private boolean collectStats() {
+    private void collectStats() {
         boolean changed = false;
+        recentHandshakeEndpoints.clear();
         for (WireGuardStore.Peer peer : store.peers) {
             long[] current = WireGuardNative.peerStats(handle, peer.suffix);
-            if (current == null || current.length != 3) {
+            if (current == null || current.length != 5) {
                 continue;
+            }
+            long ip = current[3];
+            if (ip != 0 && current[4] >= 0 && current[4] < WireGuardOffHint.HANDSHAKE_WINDOW_MS) {
+                recentHandshakeEndpoints.put(peer.id, (ip >>> 24) + "." + ((ip >>> 16) & 255)
+                        + "." + ((ip >>> 8) & 255) + "." + (ip & 255));
             }
             long[] previous = lastStats.put(peer.id, current);
             long received = Math.max(0, current[1] - (previous == null ? 0 : previous[1]));
@@ -214,7 +225,6 @@ final class WireGuardServer {
             }
         }
         statsDirty |= changed;
-        return changed;
     }
 
     private void flushStats() {
@@ -244,6 +254,7 @@ final class WireGuardServer {
             WireGuardNative.stop(handle);
             handle = 0;
             lastStats.clear();
+            recentHandshakeEndpoints.clear();
             flushStats();
         }
         serverPublicKey = null;
@@ -375,6 +386,7 @@ final class WireGuardServer {
                         }
                     }
                     lastStats.remove(id);
+                    recentHandshakeEndpoints.remove(id);
                     publish(snapshot.status);
                 }
             }
@@ -472,7 +484,8 @@ final class WireGuardServer {
                 traffic += peer.received + peer.sent;
             }
         }
-        snapshot = new Snapshot(status, peers, traffic);
+        snapshot = new Snapshot(status, peers, traffic,
+                new HashSet<>(recentHandshakeEndpoints.values()));
         main.post(() -> {
             for (Runnable observer : observers) {
                 observer.run();

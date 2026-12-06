@@ -11,6 +11,15 @@ WireGuard는 Wi-Fi Direct에 연결한 기기의 TCP·UDP 인터넷 트래픽과
 3. 터널 이름을 정하고 스위치를 켭니다. Safari 또는 다른 브라우저에서 HTTPS 페이지를 연 뒤 YouTube 앱에서 영상 재생과 탐색을 확인합니다. 공유 폰의 기기 목록에서 해당 기기를 누르면 최근 핸드셰이크 시각과 송수신 바이트를 확인할 수 있습니다.
 4. 기기를 잃어버리거나 설정 파일이 유출되면 공유 폰의 기기 메뉴에서 **등록 취소**를 누릅니다. 이 기기의 기존 터널과 이후 접속 권한이 종료됩니다. QR과 `.conf`에는 해당 기기의 개인 키가 들어 있습니다.
 
+### 터널 자동 켜기·끄기 (권장 · 한 번만 설정)
+
+- **iPhone/iPad**에서는 QR로 터널을 추가한 뒤 WireGuard 앱에서 **터널 → 편집 → 주문형 활성화(On-Demand) → Wi-Fi 켜기 → 특정 SSID만**을 선택합니다. 공유 폰의 **WireGuard (모든 앱)**에 표시되는 현재 Direct SSID를 추가합니다. 이미 Direct Wi-Fi에 가입했다면 연결된 SSID를 바로 추가할 수 있습니다. **셀룰러**를 끈 뒤 **저장**합니다. 공유 폰에서 **SSID 복사**를 누르면 폰의 클립보드에 현재 SSID가 복사됩니다. Direct Wi-Fi에 연결되면 터널이 자동으로 켜지고, 다른 곳에서는 꺼집니다. [WireGuard iOS 편집 화면](https://github.com/WireGuard/wireguard-apple/blob/master/Sources/WireGuardApp/UI/iOS/ViewController/TunnelEditTableViewController.swift)
+- **Android**의 공식 WireGuard 앱에는 SSID별 자동 설정이 없습니다. Direct Wi-Fi에 연결한 뒤 터널을 직접 켭니다. [WireGuard Android 설정](https://github.com/WireGuard/wireguard-android/blob/master/ui/src/main/res/xml/preferences.xml)
+
+연결 QR에는 자동 설정이 포함되지 않습니다. Wi-Fi Direct 자격 증명을 새로 만들기 전까지 SSID는 그대로 유지됩니다.
+
+공유 폰의 알림이나 연결 화면에 **WireGuard 꺼짐** 힌트가 보이면 해당 기기의 터널을 확인합니다. 프록시 경로로는 웹 페이지가 열려도 영상이나 일부 앱이 작동하지 않을 수 있습니다.
+
 서버는 Wi-Fi Direct 그룹 IPv4의 UDP 51820을 사용합니다. 터널의 기본 경로는 IPv4·IPv6, MTU는 1400입니다. 실제 IPv6 인터넷 접속에는 공유 폰에서 사용 가능한 IPv6 상류망이 필요합니다. Wi-Fi Direct 연결이 끊기면 같은 그룹에 다시 가입한 뒤 터널이 복구됩니다. 공유 폰의 그룹이 정지한 동안에는 터널을 끄거나 Wi-Fi Direct를 다시 시작합니다.
 
 ## PAC 프록시 (추가 앱 없이)

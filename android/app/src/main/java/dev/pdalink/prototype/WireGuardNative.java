@@ -24,6 +24,7 @@ final class WireGuardNative {
 
     static native void removePeer(long server, int addressSuffix);
     static native long[] transportStats(long server);
+    // Epoch timestamp, RX bytes, TX bytes, packed IPv4 endpoint, monotonic handshake age (-1 if absent).
     static native long[] peerStats(long server, int addressSuffix);
     static native void stop(long server);
 

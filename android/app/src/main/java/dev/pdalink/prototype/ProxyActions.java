@@ -25,6 +25,7 @@ final class ProxyActions {
     static final String EXTRA_USB_PROXY_STATUS = "usb_proxy_status";
     static final String EXTRA_WIFI_PROXY_STATUS = "wifi_proxy_status";
     static final String EXTRA_MODE = "mode";
+    static final String EXTRA_WIREGUARD_OFF_HINT = "wireguard_off_hint";
     static final String EXTRA_EGRESS = "egress";
     static final String EXTRA_GROUP_SSID = "group_ssid";
     static final String EXTRA_GROUP_PASSPHRASE = "group_passphrase";

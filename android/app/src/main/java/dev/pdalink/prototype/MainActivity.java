@@ -24,6 +24,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.text.method.ScrollingMovementMethod;
 import android.text.format.DateFormat;
 import android.view.View;
@@ -449,6 +450,8 @@ public class MainActivity extends Activity {
                 getString(R.string.wifi_target_label), currentUiState.wifiTarget));
         showConnectionQrButton.setOnClickListener(v -> showConnectionQr());
         findViewById(R.id.clientless_start_button).setOnClickListener(v -> startWifiDirect());
+        findViewById(R.id.wireguard_copy_ssid).setOnClickListener(v -> copyText(
+                getString(R.string.wireguard_ondemand_ssid_label), currentUiState.ssid));
         findViewById(R.id.clientless_copy_pac_button).setOnClickListener(v -> copyText(
                 getString(R.string.clientless_pac_label), currentUiState.wifiTarget + PAC_PATH));
         revealWifiPasswordButton.setOnClickListener(v -> {
@@ -570,6 +573,7 @@ public class MainActivity extends Activity {
                 && state.hasWifiCredentials() && !state.passphrase.isEmpty();
         boolean pacReady = ready && state.hasWifiTarget();
         findViewById(R.id.clientless_wifi_card).setVisibility(ready ? View.VISIBLE : View.GONE);
+        findViewById(R.id.wireguard_ondemand_network).setVisibility(ready ? View.VISIBLE : View.GONE);
         findViewById(R.id.clientless_pac_card).setVisibility(pacReady ? View.VISIBLE : View.GONE);
         findViewById(R.id.clientless_pac_steps).setVisibility(pacReady ? View.VISIBLE : View.GONE);
         TextView status = findViewById(R.id.clientless_status);
@@ -598,6 +602,8 @@ public class MainActivity extends Activity {
         }
         clientlessQrState = state;
         ((TextView) findViewById(R.id.clientless_ssid)).setText(state.ssid);
+        ((TextView) findViewById(R.id.wireguard_ondemand_ssid)).setText(getString(
+                R.string.wireguard_ondemand_ssid, state.ssid));
         ImageView wifiQr = findViewById(R.id.clientless_wifi_qr);
         ImageView pacQr = findViewById(R.id.clientless_pac_qr);
         wifiQr.setImageDrawable(null);
@@ -1162,6 +1168,16 @@ public class MainActivity extends Activity {
                 .downBytes(intent.getLongExtra(ProxyActions.EXTRA_TRAFFIC_DOWN_BYTES, 0L))
                 .build();
         renderSnapshot(state);
+        String wireGuardOffHint = intent.getStringExtra(ProxyActions.EXTRA_WIREGUARD_OFF_HINT);
+        renderWireGuardOffHint(findViewById(R.id.connections_wireguard_off_hint), wireGuardOffHint);
+        renderWireGuardOffHint(findViewById(R.id.clientless_wireguard_off_hint), wireGuardOffHint);
+    }
+
+    private static void renderWireGuardOffHint(TextView view, String hint) {
+        view.setVisibility(TextUtils.isEmpty(hint) ? View.GONE : View.VISIBLE);
+        if (!TextUtils.equals(view.getText(), hint)) {
+            view.setText(hint);
+        }
     }
 
     private void renderSnapshot(ProxyUiState state) {

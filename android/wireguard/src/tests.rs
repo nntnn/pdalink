@@ -293,6 +293,15 @@ fn reference_client_parallel_ipv4_and_ipv6_tcp_echo() {
     client.exchange_tcp(requests);
     let stats = server.peer_stats(CLIENT);
     assert!(stats.handshake_millis > 0 && stats.rx_bytes > 2_000_000 && stats.tx_bytes > 2_000_000);
+    assert_eq!(
+        stats.endpoint_ip,
+        Some(client.udp.local_addr().unwrap().ip())
+    );
+    assert!(
+        stats
+            .handshake_age
+            .is_some_and(|age| age < Duration::from_secs(180))
+    );
 }
 
 #[test]
@@ -490,8 +499,12 @@ fn reference_client_parallel_dns_requests_wait_for_workers() {
 fn test_peer_lease_isolated_from_regular_peers() {
     let server_key = private_key();
     let server_public = PublicKey::from(&server_key);
-    let (server, address) =
-        Server::start("127.0.0.1:0".parse().unwrap(), server_key, Arc::new(|_| None)).unwrap();
+    let (server, address) = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        server_key,
+        Arc::new(|_| None),
+    )
+    .unwrap();
     let regular_key = private_key();
     let regular_public = *PublicKey::from(&regular_key).as_bytes();
     let temporary_key = private_key();
