@@ -2,6 +2,8 @@
 
 공유하는 Android 폰에서 PdaLink를 엽니다. **다른 기기 연결 (앱 없이)**을 선택합니다. Wi-Fi Direct가 꺼져 있으면 **Wi-Fi Direct 시작**을 누르고 요청하는 권한을 허용합니다. **1. Wi-Fi 연결**에 QR이 나타나면 연결할 기기에서 스캔합니다. 카메라로 QR을 읽을 수 없는 기기에서는 Wi-Fi 목록에서 화면의 `DIRECT-*`를 고르고 공유 폰의 **Overview → Wi-Fi → Password → Show**에서 암호를 확인해 입력합니다. Wi-Fi QR에도 암호가 들어 있습니다.
 
+Wi-Fi Direct에 처음 연결하거나 다시 연결할 때는 S21 화면을 한 번 켜 주세요. 이미 연결된 기기는 화면이 꺼져도 계속 쓸 수 있습니다.
+
 ## WireGuard (모든 앱)
 
 WireGuard는 Wi-Fi Direct에 연결한 기기의 TCP·UDP 인터넷 트래픽과 DNS를 공유 폰을 통해 전달합니다. 공유 폰에는 Android 10 이상이 필요합니다. 연결할 iPhone·iPad는 App Store, Android는 Google Play에서 공식 **WireGuard** 앱을 설치합니다. Windows, macOS, Linux용 공식 클라이언트도 사용할 수 있습니다. [WireGuard 설치](https://www.wireguard.com/install/)

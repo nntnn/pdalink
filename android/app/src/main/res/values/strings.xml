@@ -194,6 +194,9 @@
     <string name="experimental_hotspot_endpoint">서버 주소 %1$s:%2$d</string>
     <string name="hotspot_ended">Android가 일반 핫스팟을 종료했습니다. 새 세션을 시작하려면 연결 설정에서 실험을 다시 켜세요.</string>
     <string name="direct_keep_awake">실험: 화면 꺼짐 중 Direct 깨우기</string>
+    <string name="direct_keep_awake_help">이 폰(S21)에서는 효과 없음 확인</string>
+    <string name="direct_screen_off_join_guidance">Wi-Fi Direct에 처음 연결하거나 다시 연결할 때는 S21 화면을 한 번 켜 주세요. 이미 연결된 기기는 화면이 꺼져도 계속 쓸 수 있습니다.</string>
+    <string name="direct_screen_off_join_notification">새 기기 연결은 화면을 켜야 가능</string>
     <string name="direct_keep_awake_interval">Direct 깨우기 간격</string>
     <string-array name="direct_keep_awake_intervals">
         <item>60초</item>

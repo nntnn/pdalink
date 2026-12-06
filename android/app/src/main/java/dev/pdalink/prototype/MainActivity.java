@@ -653,6 +653,12 @@ public class MainActivity extends Activity {
                 ? R.string.experimental_hotspot_wg_instructions : R.string.wireguard_instructions);
         ((TextView) findViewById(R.id.wireguard_ondemand_qr_note)).setText(hotspot
                 ? R.string.experimental_hotspot_qr_note : R.string.wireguard_ondemand_qr_note);
+        int directGuidanceVisibility = hotspot ? View.GONE : View.VISIBLE;
+        findViewById(R.id.clientless_wifi_screen_off_guidance).setVisibility(directGuidanceVisibility);
+        findViewById(R.id.clientless_wireguard_screen_off_guidance)
+                .setVisibility(directGuidanceVisibility);
+        findViewById(R.id.wireguard_ondemand_screen_off_guidance)
+                .setVisibility(directGuidanceVisibility);
         updateWireGuardAddButton(wireGuard.snapshot());
         boolean pacReady = ready && state.hasWifiTarget();
         findViewById(R.id.clientless_wifi_card).setVisibility(ready ? View.VISIBLE : View.GONE);

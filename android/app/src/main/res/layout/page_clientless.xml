@@ -85,6 +85,15 @@
                     android:textColor="@color/text_secondary"
                     android:textSize="14sp" />
 
+                <TextView
+                    android:id="@+id/clientless_wifi_screen_off_guidance"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_4"
+                    android:text="@string/direct_screen_off_join_guidance"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="14sp" />
+
                 <ImageView
                     android:id="@+id/clientless_wifi_qr"
                     android:layout_width="match_parent"
@@ -132,6 +141,15 @@
                     android:layout_marginTop="@dimen/space_4"
                     android:id="@+id/wireguard_instructions"
                     android:text="@string/wireguard_instructions"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="14sp" />
+
+                <TextView
+                    android:id="@+id/clientless_wireguard_screen_off_guidance"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_4"
+                    android:text="@string/direct_screen_off_join_guidance"
                     android:textColor="@color/text_secondary"
                     android:textSize="14sp" />
 
@@ -185,6 +203,15 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="@dimen/space_4"
                     android:text="@string/wireguard_ondemand_ios"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="14sp" />
+
+                <TextView
+                    android:id="@+id/wireguard_ondemand_screen_off_guidance"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_4"
+                    android:text="@string/direct_screen_off_join_guidance"
                     android:textColor="@color/text_secondary"
                     android:textSize="14sp" />
 

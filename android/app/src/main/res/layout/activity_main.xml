@@ -810,6 +810,14 @@
                         <TextView
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
+                            android:layout_marginBottom="@dimen/space_8"
+                            android:text="@string/direct_screen_off_join_guidance"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="14sp" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
                             android:text="@string/wifi_band_title"
                             android:textColor="@color/text_primary"
                             android:textSize="14sp"
@@ -867,6 +875,13 @@
                             android:saveEnabled="false"
                             android:text="@string/direct_keep_awake"
                             android:textColor="@color/text_primary" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="@string/direct_keep_awake_help"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="12sp" />
 
                         <TextView
                             android:id="@+id/direct_keep_awake_interval_label"

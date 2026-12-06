@@ -722,6 +722,7 @@ public class ProxyService extends Service {
                 String action = intent.getAction();
                 if (Intent.ACTION_SCREEN_ON.equals(action)) {
                     syncDirectKeepAwake();
+                    updateNotification();
                     if (wifiDirectStallDeferred) {
                         wifiDirectStallDeferred = false;
                         int generation = wifiClientRecoveryGeneration;
@@ -731,6 +732,7 @@ public class ProxyService extends Service {
                     }
                 } else if (Intent.ACTION_SCREEN_OFF.equals(action)) {
                     syncDirectKeepAwake();
+                    updateNotification();
                 } else if (WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION.equals(action)) {
                     handleWifiP2pState(intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1));
                 } else if (WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION.equals(action)
@@ -2239,7 +2241,14 @@ public class ProxyService extends Service {
         if (wifiDirectEnabled) {
             text += "\n" + wifiDirectLockStatus();
         }
-        return wireGuardOffHint.isEmpty() ? text : wireGuardOffHint + "\n" + text;
+        if (!wireGuardOffHint.isEmpty()) {
+            text = wireGuardOffHint + "\n" + text;
+        }
+        if (wifiDirectEnabled && wifiGroupOwned && !groupInterface.isEmpty()
+                && wifiGroupClientCount == 0 && !getSystemService(PowerManager.class).isInteractive()) {
+            return getString(R.string.direct_screen_off_join_notification) + "\n" + text;
+        }
+        return text;
     }
 
     private String egressSummary() {
