@@ -14,7 +14,10 @@ RES_DIR="$ROOT/android/app/src/main/res"
 RES_FLAT="$OUT_DIR/resources.zip"
 KEYSTORE="$ROOT/android/app/build/debug.keystore"
 LEGACY_KEYSTORE="$OUT_DIR/debug.keystore"
-ZXING_JAR="$ROOT/.tools/android-deps/core-3.5.3.jar"
+DEPS_DIR="$ROOT/.tools/android-deps"
+ZXING_JAR="$DEPS_DIR/core-3.5.3.jar"
+ANNOTATION_JAR="$DEPS_DIR/annotation-1.3.0.jar"
+SHIZUKU_VERSION=13.1.5
 NATIVE_DIR="$OUT_DIR/native"
 
 require_file() {
@@ -27,10 +30,18 @@ require_file() {
 
 require_file "$ANDROID_JAR"
 require_file "$BUILD_TOOLS/aapt2"
+require_file "$BUILD_TOOLS/aidl"
 require_file "$BUILD_TOOLS/d8"
 require_file "$BUILD_TOOLS/zipalign"
 require_file "$BUILD_TOOLS/apksigner"
 require_file "$ZXING_JAR"
+require_file "$ANNOTATION_JAR"
+SHIZUKU_AARS=()
+for artifact in api provider aidl shared; do
+  archive="$DEPS_DIR/shizuku-$artifact-$SHIZUKU_VERSION.aar"
+  require_file "$archive"
+  SHIZUKU_AARS+=("$archive")
+done
 
 java_major_version() {
   java -XshowSettings:properties -version 2>&1 \
@@ -105,6 +116,20 @@ fi
   --version-name 0.1.0 \
   "${LINK_INPUTS[@]}"
 
+AIDL_DIR="$ROOT/android/app/src/main/aidl"
+for interface in "$AIDL_DIR"/dev/pdalink/prototype/*.aidl; do
+  "$BUILD_TOOLS/aidl" -I"$AIDL_DIR" -o"$GEN_DIR" "$interface"
+done
+
+LIBRARIES=("$ZXING_JAR" "$ANNOTATION_JAR")
+for archive in "${SHIZUKU_AARS[@]}"; do
+  name="${archive##*/}"
+  jar="$OUT_DIR/${name%.aar}.jar"
+  unzip -p "$archive" classes.jar > "$jar"
+  LIBRARIES+=("$jar")
+done
+CLASSPATH="$(IFS=:; echo "${LIBRARIES[*]}")"
+
 mapfile -t JAVA_SOURCES < <(find \
   "${APP_SOURCES[@]}" \
   "$ROOT/android/shared/src/main/java" \
@@ -114,7 +139,7 @@ mapfile -t JAVA_SOURCES < <(find \
 java --add-modules jdk.compiler com.sun.tools.javac.Main \
   -source 8 \
   -target 8 \
-  -classpath "$ANDROID_JAR:$ZXING_JAR" \
+  -classpath "$ANDROID_JAR:$CLASSPATH" \
   -d "$CLASS_DIR" \
   "${JAVA_SOURCES[@]}"
 
@@ -122,7 +147,7 @@ java --add-modules jdk.compiler com.sun.tools.javac.Main \
   --lib "$ANDROID_JAR" \
   --min-api 23 \
   --output "$DEX_DIR" \
-  "$ZXING_JAR" \
+  "${LIBRARIES[@]}" \
   $(find "$CLASS_DIR" -name '*.class' -print)
 
 cp "$OUT_DIR/app-unsigned.apk" "$OUT_DIR/app-with-dex.apk"

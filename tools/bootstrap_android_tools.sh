@@ -150,6 +150,19 @@ if [[ ! -x "$GRADLE_DIR/gradle-8.10.2/bin/gradle" ]]; then
 fi
 
 download "$ZXING_CORE_URL" "$ANDROID_DEPS_DIR/core-3.5.3.jar" "$ZXING_CORE_SHA256"
+shizuku_version=13.1.5
+while read -r artifact sha256; do
+  download "https://repo.maven.apache.org/maven2/dev/rikka/shizuku/$artifact/$shizuku_version/$artifact-$shizuku_version.aar" \
+    "$ANDROID_DEPS_DIR/shizuku-$artifact-$shizuku_version.aar" "$sha256"
+done <<'SHIZUKU'
+api 4def9bde498ef8626614c2fc5db9af4749c86f16f6c33e3f5658d35e70bab59b
+provider b0f18cd9812464ec171c53cac93a819fe411718a3965c311f01eb4de265381b3
+aidl 33fe7191cdd69fcb66d649264f3b0c47acb2f3d6343afc05b98dbbff6f221963
+shared 4659642c9339be0a26e9c65bb8648f7ad6d8f4a465f557993ccbc78802381635
+SHIZUKU
+download "https://dl.google.com/dl/android/maven2/androidx/annotation/annotation/1.3.0/annotation-1.3.0.jar" \
+  "$ANDROID_DEPS_DIR/annotation-1.3.0.jar" 97dc45afefe3a1e421da42b8b6e9f90491477c45fc6178203e3a5e8a05ee8553
+
 
 TUN2PROXY_ARCHIVE="$CACHE_DIR/tun2proxy-android-libs-0.8.2.zip"
 TUN2PROXY_DIR="$ANDROID_DEPS_DIR/tun2proxy-0.8.2"

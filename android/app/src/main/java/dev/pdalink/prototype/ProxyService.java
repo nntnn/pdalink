@@ -31,6 +31,8 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 
+import rikka.shizuku.Shizuku;
+
 import java.io.FileDescriptor;
 import java.io.PrintWriter;
 import java.security.SecureRandom;
@@ -59,7 +61,8 @@ public class ProxyService extends Service {
     static final boolean DEFAULT_SCREEN_OFF_JOIN = true;
     static final String PREF_DIRECT_KEEP_AWAKE = "wifi_direct_keep_awake_experiment";
     static final String PREF_DIRECT_KEEP_AWAKE_SECONDS = "wifi_direct_keep_awake_seconds";
-    static final String PREF_EXPERIMENTAL_HOTSPOT = "local_hotspot_experiment";
+    static final String PREF_FIXED_HOTSPOT = "fixed_local_hotspot";
+    private static String fixedHotspotUiPassphrase = "";
     private static final String DIRECT_KEEP_AWAKE_TAG = "PdaLink:DirectKeepAwake";
     private static final String PREF_USB_PROXY_ENABLED = "usb_proxy_enabled";
     private static final String PREF_WIFI_DIRECT_ENABLED = "wifi_direct_enabled";
@@ -113,6 +116,14 @@ public class ProxyService extends Service {
     private int directListenRejected;
     private final LocalHotspotExperiment hotspotExperiment = new LocalHotspotExperiment();
     private SharedPreferences sharingPrefs;
+    private final Runnable prepareFixedHotspotWhenIdle = this::prepareFixedHotspot;
+    private FixedHotspotClient fixedHotspotClient;
+    private FixedHotspotConfig fixedHotspotConfig;
+    private int fixedHotspotIssue;
+    private final Shizuku.OnBinderReceivedListener shizukuReceived = this::maybeStartFixedHotspot;
+    private final Shizuku.OnBinderDeadListener shizukuDied = () -> {
+        if (fixedHotspotRequested()) failFixedHotspot(R.string.fixed_hotspot_server_missing);
+    };
     private final SharedPreferences.OnSharedPreferenceChangeListener sharingPreferenceListener =
             (preferences, key) -> {
                 if (PREF_SCREEN_OFF_JOIN.equals(key)) {
@@ -125,6 +136,12 @@ public class ProxyService extends Service {
                         cancelWifiDirectClientDropRecovery();
                     }
                     syncDirectKeepAwake();
+                } else if (PREF_FIXED_HOTSPOT.equals(key)) {
+                    if (fixedHotspotRequested()) {
+                        maybeStartFixedHotspot();
+                    } else {
+                        clearFixedHotspotSelection();
+                    }
                 }
             };
     private WifiP2pManager wifiP2pManager;
@@ -223,10 +240,14 @@ public class ProxyService extends Service {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .edit()
                 .remove(PREF_LOCAL_HOTSPOT_ENABLED)
-                .remove(PREF_EXPERIMENTAL_HOTSPOT)
+                .remove("local_hotspot_experiment")
                 .apply();
         networkSelector = new NetworkSelector(this, this::status);
         networkSelector.start();
+        if (Build.VERSION.SDK_INT >= 33) {
+            Shizuku.addBinderReceivedListener(shizukuReceived);
+            Shizuku.addBinderDeadListener(shizukuDied);
+        }
     }
 
     @Override
@@ -253,9 +274,9 @@ public class ProxyService extends Service {
                     && intent.hasExtra(ProxyActions.EXTRA_WIFI_BAND)
                     ? WifiDirectBand.normalize(intent.getStringExtra(ProxyActions.EXTRA_WIFI_BAND))
                     : WifiDirectBand.load(this);
-            boolean switching = localHotspotEnabled || localHotspotReservation != null;
+            boolean switching = localHotspotEnabled;
+            disableFixedHotspot();
             if (switching) {
-                endHotspotExperiment(false);
                 stopLocalHotspot();
             }
             wifiNativePeerReconnectEnabled = false;
@@ -302,25 +323,12 @@ public class ProxyService extends Service {
                             false));
             return START_STICKY;
         }
-        if (ProxyActions.ACTION_START_LOCAL_HOTSPOT.equals(action)
-                || ProxyActions.ACTION_START_EXPERIMENTAL_HOTSPOT.equals(action)) {
+        if (ProxyActions.ACTION_START_LOCAL_HOTSPOT.equals(action)) {
             if (Build.VERSION.SDK_INT < 26) {
                 status("Local Hotspot requires Android 8.0 or later");
                 return START_STICKY;
             }
-            if (ProxyActions.ACTION_START_EXPERIMENTAL_HOTSPOT.equals(action)) {
-                if (wifiGroupOperationInProgress || wifiNativePeerNegotiationAccepted
-                        || !pendingWifiDirectPeer.isEmpty()) {
-                    status("Local Hotspot unavailable while Wi-Fi Direct is changing groups");
-                    return START_STICKY;
-                }
-                hotspotExperiment.select(wifiDirectEnabled);
-                sharingPrefs.edit().putBoolean(PREF_EXPERIMENTAL_HOTSPOT, true).apply();
-                if (localHotspotReservation != null) {
-                    scheduleLocalHotspotAddressDiscovery(localHotspotGeneration, 0);
-                    return START_STICKY;
-                }
-            }
+            disableFixedHotspot();
             localHotspotStartAuthorized = true;
             setLocalHotspotEnabled(true);
             startUsbProxyServer();
@@ -345,7 +353,7 @@ public class ProxyService extends Service {
         if (ProxyActions.ACTION_STOP.equals(action)) {
             setUsbProxyEnabled(false);
             setPrimaryMode(Mode.USB);
-            endHotspotExperiment(false);
+            disableFixedHotspot();
             setWifiDirectEnabled(false);
             setLocalHotspotEnabled(false);
             status("Stopping service");
@@ -354,7 +362,7 @@ public class ProxyService extends Service {
         }
         if (ProxyActions.ACTION_STOP_WIFI.equals(action)) {
             startUsbProxyServer();
-            endHotspotExperiment(false);
+            disableFixedHotspot();
             stopWifiDirect();
             stopLocalHotspot();
             status("Wi-Fi stopped; USB proxy remains active");
@@ -367,25 +375,17 @@ public class ProxyService extends Service {
             updateNotification();
             return START_STICKY;
         }
-        if (ProxyActions.ACTION_STOP_EXPERIMENTAL_HOTSPOT.equals(action)) {
-            if (hotspotExperiment.isSelected()) {
-                finishLocalHotspotExperiment("Local Hotspot experiment stopped");
-            }
-            return START_STICKY;
-        }
         if (ProxyActions.ACTION_STOP_LOCAL_HOTSPOT.equals(action)) {
             startUsbProxyServer();
-            if (hotspotExperiment.isSelected()) {
-                finishLocalHotspotExperiment("Local Hotspot experiment stopped");
-            } else {
-                stopLocalHotspot();
-                status("Local Hotspot stopped; USB proxy remains active");
-            }
+            disableFixedHotspot();
+            stopLocalHotspot();
+            status("Local Hotspot stopped; USB proxy remains active");
             return START_STICKY;
         }
 
         Mode requestedMode = parseMode(action);
         if (ProxyActions.ACTION_REFRESH.equals(action)) {
+            maybeStartFixedHotspot();
             if (usbProxyEnabled || !getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                     .contains(PREF_USB_PROXY_ENABLED)) {
                 startUsbProxyServer();
@@ -398,7 +398,7 @@ public class ProxyService extends Service {
                 setupWifiP2p();
                 requestGroupInfo();
             } else if (localHotspotEnabled) {
-                if (localHotspotReservation != null) {
+                if (hasLocalHotspotReservation()) {
                     scheduleLocalHotspotAddressDiscovery(localHotspotGeneration, 0);
                 } else {
                     status("Local Hotspot is not active; start it explicitly to create a new reservation");
@@ -423,7 +423,7 @@ public class ProxyService extends Service {
         if (wifiDirectEnabled) {
             setupWifiP2p();
             createGroup();
-        } else if (localHotspotEnabled && localHotspotReservation != null) {
+        } else if (localHotspotEnabled && hasLocalHotspotReservation()) {
             scheduleLocalHotspotAddressDiscovery(localHotspotGeneration, 0);
         } else {
             inspectStartupGroupWhenIdle();
@@ -438,7 +438,7 @@ public class ProxyService extends Service {
     }
 
     private int restoreSharing() {
-        if (!usbProxyEnabled && !wifiDirectEnabled) {
+        if (!usbProxyEnabled && !wifiDirectEnabled && !fixedHotspotRequested()) {
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -453,6 +453,7 @@ public class ProxyService extends Service {
         if (productUsbEnabled) {
             startProductUsbBridge();
         }
+        maybeStartFixedHotspot();
         getSystemService(NotificationManager.class).cancel(SharingRecoveryReceiver.NOTIFICATION_ID);
         status("Restoring saved sharing: " + modeLabel());
         updateNotification();
@@ -462,7 +463,11 @@ public class ProxyService extends Service {
     @Override
     public void onDestroy() {
         LocalHotspotDebugState.clear();
-        endHotspotExperiment(false);
+        if (Build.VERSION.SDK_INT >= 33) {
+            Shizuku.removeBinderReceivedListener(shizukuReceived);
+            Shizuku.removeBinderDeadListener(shizukuDied);
+        }
+        hotspotExperiment.end(false);
         sharingPrefs.unregisterOnSharedPreferenceChangeListener(sharingPreferenceListener);
         wifiDirectLocks.close();
         directKeepAwake.stop();
@@ -505,9 +510,11 @@ public class ProxyService extends Service {
         output.println("direct_keep_awake_ticks=" + directListenTicks);
         output.println("direct_keep_awake_accepted=" + directListenAccepted);
         output.println("direct_keep_awake_rejected=" + directListenRejected);
-        output.println("experimental_hotspot=" + hotspotExperiment.isSelected());
-        output.println("lohs_active=" + (localHotspotReservation != null));
-        if (localHotspotReservation != null && !wifiProxyHost.isEmpty()) {
+        output.println("experimental_hotspot=false");
+        output.println("fixed_hotspot_requested=" + fixedHotspotRequested());
+        output.println("fixed_hotspot_active=" + !fixedHotspotUiPassphrase.isEmpty());
+        output.println("lohs_active=" + hasLocalHotspotReservation());
+        if (hasLocalHotspotReservation() && !wifiProxyHost.isEmpty()) {
             output.println("lohs_interface=" + groupInterface);
             output.println("lohs_gateway=" + wifiProxyHost);
             output.println("lohs_proxy_port=" + wifiProxyPort());
@@ -1099,12 +1106,114 @@ public class ProxyService extends Service {
         }
     }
 
+    private boolean fixedHotspotRequested() {
+        return sharingPrefs.getBoolean(PREF_FIXED_HOTSPOT, false);
+    }
+
+    static String fixedHotspotUiPassphrase() {
+        return fixedHotspotUiPassphrase;
+    }
+
+    private boolean hasLocalHotspotReservation() {
+        return localHotspotReservation != null || !fixedHotspotUiPassphrase.isEmpty();
+    }
+
+    private void maybeStartFixedHotspot() {
+        if (!fixedHotspotRequested() || fixedHotspotClient != null) return;
+        switch (FixedHotspotAccess.current()) {
+            case UNSUPPORTED:
+                failFixedHotspot(R.string.fixed_hotspot_unsupported);
+                return;
+            case SERVER_MISSING:
+                failFixedHotspot(R.string.fixed_hotspot_server_missing);
+                return;
+            case PERMISSION_REQUIRED:
+                failFixedHotspot(R.string.fixed_hotspot_permission_help);
+                return;
+            case READY:
+                break;
+        }
+        fixedHotspotIssue = 0;
+        fixedHotspotClient = new FixedHotspotClient(this, mainHandler, new FixedHotspotClient.Listener() {
+            @Override public void onReady() { prepareFixedHotspot(); }
+
+            @Override public void onStarted() {
+                localHotspotStartPending = false;
+                localHotspotStartAuthorized = false;
+                groupSsid = fixedHotspotConfig.ssid;
+                fixedHotspotUiPassphrase = fixedHotspotConfig.passphrase;
+                wifiSecurity = "WPA2-PSK";
+                groupInterface = "discovering";
+                wifiGroupClientCount = -1;
+                scheduleLocalHotspotAddressDiscovery(localHotspotGeneration, 0);
+            }
+
+            @Override public void onFailure(int message) { failFixedHotspot(message); }
+        });
+        fixedHotspotClient.bind();
+    }
+
+    private void prepareFixedHotspot() {
+        if (fixedHotspotClient == null || !fixedHotspotRequested()) return;
+        if (wifiGroupOperationInProgress || wifiNativePeerNegotiationAccepted
+                || !pendingWifiDirectPeer.isEmpty()) {
+            mainHandler.postDelayed(prepareFixedHotspotWhenIdle, 500);
+            return;
+        }
+        try {
+            fixedHotspotConfig = FixedHotspotCredentials.loadOrCreate(this);
+        } catch (Exception e) {
+            failFixedHotspot(R.string.fixed_hotspot_credentials_failed);
+            return;
+        }
+        if (localHotspotEnabled) stopLocalHotspot(false);
+        hotspotExperiment.select(wifiDirectEnabled);
+        localHotspotStartAuthorized = true;
+        setLocalHotspotEnabled(true);
+        prepareLocalHotspot();
+    }
+
+    private void disableFixedHotspot() {
+        sharingPrefs.edit().remove(PREF_FIXED_HOTSPOT).apply();
+    }
+
+    private void clearFixedHotspotSelection() {
+        fixedHotspotIssue = 0;
+        if (hotspotExperiment.isSelected()) {
+            finishLocalHotspotExperiment(getString(R.string.fixed_hotspot_stopped));
+        } else {
+            closeFixedHotspotClient();
+            broadcastSnapshot();
+            updateNotification();
+        }
+    }
+
+    private void failFixedHotspot(int message) {
+        fixedHotspotIssue = message;
+        if (hotspotExperiment.isSelected()) {
+            finishLocalHotspotExperiment(getString(message));
+        } else {
+            closeFixedHotspotClient();
+            if (!localHotspotEnabled) resumeDirectAfterHotspot();
+            status(getString(message));
+        }
+    }
+
+    private void closeFixedHotspotClient() {
+        mainHandler.removeCallbacks(prepareFixedHotspotWhenIdle);
+        FixedHotspotClient client = fixedHotspotClient;
+        fixedHotspotClient = null;
+        fixedHotspotConfig = null;
+        fixedHotspotUiPassphrase = "";
+        if (client != null) client.close();
+    }
+
     private void prepareLocalHotspot() {
         if (!localHotspotEnabled
                 || !localHotspotStartAuthorized
                 || localHotspotPreparationPending
                 || localHotspotStartPending
-                || localHotspotReservation != null) {
+                || hasLocalHotspotReservation()) {
             return;
         }
         localHotspotPreparationPending = true;
@@ -1195,7 +1304,7 @@ public class ProxyService extends Service {
         if (!localHotspotEnabled
                 || !localHotspotStartAuthorized
                 || localHotspotStartPending
-                || localHotspotReservation != null) {
+                || hasLocalHotspotReservation()) {
             return;
         }
         WifiManager wifiManager = (WifiManager) getApplicationContext()
@@ -1212,6 +1321,11 @@ public class ProxyService extends Service {
         clearGroupInfo();
         int generation = ++localHotspotGeneration;
         localHotspotStartPending = true;
+        if (hotspotExperiment.isSelected()) {
+            fixedHotspotClient.start(fixedHotspotConfig);
+            status(getString(R.string.experimental_hotspot_starting));
+            return;
+        }
         try {
             wifiManager.startLocalOnlyHotspot(new WifiManager.LocalOnlyHotspotCallback() {
                 @Override
@@ -1309,7 +1423,7 @@ public class ProxyService extends Service {
 
     private void scheduleLocalHotspotAddressDiscovery(int generation, int attempt) {
         if (!localHotspotEnabled
-                || localHotspotReservation == null
+                || !hasLocalHotspotReservation()
                 || generation != localHotspotGeneration) {
             return;
         }
@@ -1370,32 +1484,36 @@ public class ProxyService extends Service {
         }
     }
 
-    private boolean endHotspotExperiment(boolean restore) {
-        if (!hotspotExperiment.isSelected()) {
-            return false;
-        }
-        sharingPrefs.edit().remove(PREF_EXPERIMENTAL_HOTSPOT).apply();
-        return hotspotExperiment.end(restore);
-    }
-
     private void finishLocalHotspotExperiment(String message) {
-        boolean resumeDirect = endHotspotExperiment(true);
+        boolean fixed = hotspotExperiment.isSelected();
+        boolean resumeDirect = hotspotExperiment.end(true);
         stopLocalHotspot();
-        if (resumeDirect && !wifiDirectEnabled) {
-            setWifiDirectEnabled(true);
-            startupWifiGroupCheckPending = true;
-            mainHandler.postDelayed(() -> {
-                if (wifiDirectEnabled && !localHotspotEnabled) {
-                    restoreSharing();
-                }
-            }, 1_000);
+        if (fixed && fixedHotspotRequested() && fixedHotspotIssue == 0) {
+            fixedHotspotIssue = R.string.fixed_hotspot_failed;
         }
+        if (resumeDirect || (fixed && fixedHotspotRequested())) resumeDirectAfterHotspot();
         status(message);
     }
 
+    private void resumeDirectAfterHotspot() {
+        if (wifiDirectEnabled) return;
+        setWifiDirectEnabled(true);
+        startupWifiGroupCheckPending = true;
+        mainHandler.postDelayed(() -> {
+            if (wifiDirectEnabled && !localHotspotEnabled) {
+                setupWifiP2p();
+                createGroup();
+            }
+        }, 1_000);
+    }
+
     private void stopLocalHotspot() {
+        stopLocalHotspot(true);
+    }
+
+    private void stopLocalHotspot(boolean closeFixedClient) {
         setLocalHotspotEnabled(false);
-        closeLocalHotspotReservation();
+        closeLocalHotspotReservation(closeFixedClient);
         if (!wifiDirectEnabled) {
             closeWifiProxyServer();
             clearGroupInfo();
@@ -1404,24 +1522,27 @@ public class ProxyService extends Service {
         }
     }
 
-    @TargetApi(26)
     private void closeLocalHotspotReservation() {
+        closeLocalHotspotReservation(true);
+    }
+
+    @TargetApi(26)
+    private void closeLocalHotspotReservation(boolean closeFixedClient) {
         LocalHotspotDebugState.clear();
+        if (closeFixedClient) closeFixedHotspotClient();
         localHotspotStartAuthorized = false;
         localHotspotGeneration++;
         localHotspotStartPending = false;
         localHotspotPreparationPending = false;
         WifiManager.LocalOnlyHotspotReservation reservation = localHotspotReservation;
         localHotspotReservation = null;
-        if (reservation != null) {
-            reservation.close();
-        }
+        if (reservation != null) reservation.close();
     }
 
     private void publishLocalHotspotDebugState() {
         int port = wifiProxyPort();
         if (!localHotspotEnabled
-                || localHotspotReservation == null
+                || !hasLocalHotspotReservation()
                 || wifiProxyServer == null
                 || !wifiProxyServer.isRunning()
                 || groupSsid.isEmpty()
@@ -2232,6 +2353,7 @@ public class ProxyService extends Service {
 
     private String buildNotificationText() {
         String text = modeLabel() + ": " + proxySummary() + " egress " + egressSummary();
+        if (fixedHotspotIssue != 0) text = getString(fixedHotspotIssue) + "\n" + text;
         WireGuardServer.Snapshot vpn = wireGuard.snapshot();
         if ((wifiDirectEnabled || hotspotExperiment.isSelected())
                 && vpn.status == WireGuardServer.Status.READY) {
@@ -2321,6 +2443,10 @@ public class ProxyService extends Service {
         intent.putExtra(ProxyActions.EXTRA_EGRESS, egressSummary());
         intent.putExtra(ProxyActions.EXTRA_GROUP_SSID, groupSsid);
         intent.putExtra(ProxyActions.EXTRA_GROUP_PASSPHRASE, groupPassphrase);
+        intent.putExtra(ProxyActions.EXTRA_FIXED_HOTSPOT_ACTIVE, hotspotExperiment.isSelected());
+        if (fixedHotspotIssue != 0) {
+            intent.putExtra(ProxyActions.EXTRA_FIXED_HOTSPOT_ISSUE, getString(fixedHotspotIssue));
+        }
         intent.putExtra(ProxyActions.EXTRA_GROUP_INTERFACE, groupInterface);
         intent.putExtra(ProxyActions.EXTRA_WIFI_GROUP_OWNED, wifiGroupOwned);
         intent.putExtra(ProxyActions.EXTRA_WIFI_DIRECT_LOCK_STATUS, wifiDirectLockStatus());

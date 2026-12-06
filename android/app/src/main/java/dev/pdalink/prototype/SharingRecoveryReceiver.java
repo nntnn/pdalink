@@ -28,8 +28,9 @@ public final class SharingRecoveryReceiver extends BroadcastReceiver {
         String mode = prefs.getString(ProxyService.PREF_MODE, "");
         boolean direct = ProxyService.savedDirectEnabled(prefs, mode);
         boolean usb = ProxyService.savedUsbEnabled(prefs, mode);
+        boolean fixedHotspot = prefs.getBoolean(ProxyService.PREF_FIXED_HOTSPOT, false);
         String action = intent.getAction();
-        if (!shouldRestore(action, direct || usb)) {
+        if (!shouldRestore(action, direct || usb || fixedHotspot)) {
             Log.i(TAG, "No saved sharing to restore for " + action);
             return;
         }

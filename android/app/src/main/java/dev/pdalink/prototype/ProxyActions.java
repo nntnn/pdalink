@@ -11,10 +11,6 @@ final class ProxyActions {
     static final String ACTION_INVITE_WIFI_DIRECT_PEER =
             "dev.pdalink.prototype.INVITE_WIFI_DIRECT_PEER";
     static final String ACTION_STOP_WIFI_DIRECT = "dev.pdalink.prototype.STOP_WIFI_DIRECT";
-    static final String ACTION_START_EXPERIMENTAL_HOTSPOT =
-            "dev.pdalink.prototype.START_EXPERIMENTAL_HOTSPOT";
-    static final String ACTION_STOP_EXPERIMENTAL_HOTSPOT =
-            "dev.pdalink.prototype.STOP_EXPERIMENTAL_HOTSPOT";
     static final String ACTION_CONFIGURE_DIRECT_KEEP_AWAKE =
             "dev.pdalink.prototype.CONFIGURE_DIRECT_KEEP_AWAKE";
     static final String EXTRA_ENABLED = "enabled";
@@ -26,6 +22,8 @@ final class ProxyActions {
     static final String ACTION_STOP = "dev.pdalink.prototype.STOP";
     static final String ACTION_REFRESH = "dev.pdalink.prototype.REFRESH";
     static final String ACTION_STATUS = "dev.pdalink.prototype.STATUS";
+    static final String EXTRA_FIXED_HOTSPOT_ACTIVE = "fixed_hotspot_active";
+    static final String EXTRA_FIXED_HOTSPOT_ISSUE = "fixed_hotspot_issue";
     static final String EXTRA_STATUS = "status";
     static final String EXTRA_PROXY_STATUS = "proxy_status";
     static final String EXTRA_PROXY_PORT = "proxy_port";

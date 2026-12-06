@@ -794,6 +794,20 @@
                         android:textSize="12sp" />
 
                     <Button
+                        android:id="@+id/fixed_hotspot_permission"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/fixed_hotspot_permission"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/fixed_hotspot_issue"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:textColor="@color/text_secondary"
+                        android:visibility="gone" />
+
+                    <Button
                         android:id="@+id/rotate_wifi_credentials_button"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"

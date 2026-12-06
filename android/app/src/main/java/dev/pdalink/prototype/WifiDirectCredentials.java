@@ -12,7 +12,7 @@ final class WifiDirectCredentials {
     static String[] create(SecureRandom random) {
         return new String[]{"DIRECT-PD-PdaLink-" + token(random, 6), token(random, 16)};
     }
-    private static String token(SecureRandom random, int length) {
+    static String token(SecureRandom random, int length) {
         String alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
         StringBuilder token = new StringBuilder(length);
         for (int index = 0; index < length; index++) {

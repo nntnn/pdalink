@@ -1,6 +1,6 @@
 package dev.pdalink.prototype;
 
-/** Tracks the foreground-only opt-in and the Direct transport to resume afterward. */
+/** Tracks the active fixed hotspot and whether to resume the saved Direct transport. */
 final class LocalHotspotExperiment {
     private boolean selected;
     private boolean resumeDirect;
