@@ -86,6 +86,9 @@ public class ProxyService extends Service {
     private static final long WIFI_DIRECT_NATIVE_NEGOTIATION_TIMEOUT_MS = 35000L;
     private static final long WIFI_DIRECT_BIND_INITIAL_RETRY_MS = 100L;
     private static final long WIFI_DIRECT_BIND_MAX_RETRY_MS = 2000L;
+    private static final long P2P_CALLBACK_TIMEOUT_MS = 8_000;
+    private static final int HOTSPOT_BIND_ATTEMPTS = 20;
+    private static final String PREF_LAST_SYSTEM_HOTSPOT_GATEWAY = "last_system_hotspot_gateway";
     private static final long WIFI_DIRECT_REMOVAL_POLL_MS = 250L;
     private static final int WIFI_DIRECT_REMOVAL_POLLS = 12;
 
@@ -98,6 +101,26 @@ public class ProxyService extends Service {
     private volatile HttpProxyServer usbProxyServer;
     private volatile HttpProxyServer wifiProxyServer;
     private NetworkSelector networkSelector;
+    private final SystemHotspot systemHotspot = new SystemHotspot();
+    private volatile boolean systemHotspotActive;
+    private volatile boolean systemHotspotGatewayChanged;
+    private int hotspotBindAttempts;
+    private final Runnable hotspotBindRetry = this::bindSystemHotspot;
+    private final BroadcastReceiver systemHotspotReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            handleSystemHotspotEvent(intent);
+        }
+    };
+    private final DirectRequestWatchdog directWatchdog = new DirectRequestWatchdog(
+            new DirectRequestWatchdog.Scheduler() {
+                @Override public void schedule(Runnable task) {
+                    mainHandler.postDelayed(task, P2P_CALLBACK_TIMEOUT_MS);
+                }
+
+                @Override public void cancel(Runnable task) {
+                    mainHandler.removeCallbacks(task);
+                }
+            }, this::onDirectRequestTimeout);
     private WireGuardServer wireGuard;
     private final Runnable wireGuardObserver = () -> {
         refreshWireGuardOffHint();
@@ -122,7 +145,9 @@ public class ProxyService extends Service {
     private int fixedHotspotIssue;
     private final Shizuku.OnBinderReceivedListener shizukuReceived = this::maybeStartFixedHotspot;
     private final Shizuku.OnBinderDeadListener shizukuDied = () -> {
-        if (fixedHotspotRequested()) failFixedHotspot(R.string.fixed_hotspot_server_missing);
+        if (!systemHotspotActive && fixedHotspotRequested()) {
+            failFixedHotspot(R.string.fixed_hotspot_server_missing);
+        }
     };
     private final SharedPreferences.OnSharedPreferenceChangeListener sharingPreferenceListener =
             (preferences, key) -> {
@@ -243,7 +268,10 @@ public class ProxyService extends Service {
                 .remove("local_hotspot_experiment")
                 .apply();
         networkSelector = new NetworkSelector(this, this::status);
-        networkSelector.start();
+        startWatchingSystemHotspot();
+        networkSelector.start(() -> mainHandler.post(() -> {
+            if (systemHotspotActive) refreshSystemHotspot();
+        }));
         if (Build.VERSION.SDK_INT >= 33) {
             Shizuku.addBinderReceivedListener(shizukuReceived);
             Shizuku.addBinderDeadListener(shizukuDied);
@@ -260,7 +288,7 @@ public class ProxyService extends Service {
             // Same setting as the UI. The service entry point requires android.permission.DUMP.
             sharingPrefs.edit().putBoolean(PREF_DIRECT_KEEP_AWAKE,
                     intent.getBooleanExtra(ProxyActions.EXTRA_ENABLED, false)).apply();
-            if (!wifiDirectEnabled && !localHotspotEnabled && !usbProxyEnabled) {
+            if (!systemHotspotActive && !wifiDirectEnabled && !localHotspotEnabled && !usbProxyEnabled) {
                 stopSelf();
                 return START_NOT_STICKY;
             }
@@ -274,6 +302,7 @@ public class ProxyService extends Service {
                     && intent.hasExtra(ProxyActions.EXTRA_WIFI_BAND)
                     ? WifiDirectBand.normalize(intent.getStringExtra(ProxyActions.EXTRA_WIFI_BAND))
                     : WifiDirectBand.load(this);
+            retryDirectAfterApprovalWait();
             boolean switching = localHotspotEnabled;
             disableFixedHotspot();
             if (switching) {
@@ -286,7 +315,7 @@ public class ProxyService extends Service {
             setWifiDirectEnabled(true);
             startUsbProxyServer();
             Runnable start = () -> {
-                if (!wifiDirectEnabled) {
+                if (!wifiDirectEnabled || systemHotspotActive) {
                     return;
                 }
                 setupWifiP2p();
@@ -297,7 +326,8 @@ public class ProxyService extends Service {
             } else {
                 start.run();
             }
-            status("Transports " + modeLabel() + " active");
+            status(systemHotspotActive ? getString(R.string.system_hotspot_direct_paused)
+                    : "Starting Wi-Fi Direct");
             return START_STICKY;
         }
         if (ProxyActions.ACTION_ROTATE_WIFI_DIRECT.equals(action)) {
@@ -324,6 +354,10 @@ public class ProxyService extends Service {
             return START_STICKY;
         }
         if (ProxyActions.ACTION_START_LOCAL_HOTSPOT.equals(action)) {
+            if (systemHotspotActive) {
+                status(getString(R.string.system_hotspot_direct_paused));
+                return START_STICKY;
+            }
             if (Build.VERSION.SDK_INT < 26) {
                 status("Local Hotspot requires Android 8.0 or later");
                 return START_STICKY;
@@ -341,7 +375,7 @@ public class ProxyService extends Service {
             setPrimaryMode(Mode.USB);
             closeUsbProxyServer();
             closeProductUsbBridge(true);
-            if (!wifiDirectEnabled && !localHotspotEnabled) {
+            if (!systemHotspotActive && !wifiDirectEnabled && !localHotspotEnabled) {
                 status("Stopping USB proxy service");
                 stopSelf();
                 return START_NOT_STICKY;
@@ -394,7 +428,12 @@ public class ProxyService extends Service {
                 productUsbReopenAttempts = 0;
                 startProductUsbBridge();
             }
-            if (wifiDirectEnabled) {
+            if (systemHotspotActive) {
+                refreshSystemHotspot();
+            } else if (wifiDirectEnabled && directWatchdog.isWaiting()) {
+                retryDirectAfterApprovalWait();
+                createGroup();
+            } else if (wifiDirectEnabled) {
                 setupWifiP2p();
                 requestGroupInfo();
             } else if (localHotspotEnabled) {
@@ -438,14 +477,14 @@ public class ProxyService extends Service {
     }
 
     private int restoreSharing() {
-        if (!usbProxyEnabled && !wifiDirectEnabled && !fixedHotspotRequested()) {
+        if (!systemHotspotActive && !usbProxyEnabled && !wifiDirectEnabled && !fixedHotspotRequested()) {
             stopSelf();
             return START_NOT_STICKY;
         }
         if (usbProxyEnabled) {
             ensureUsbProxyServer();
         }
-        if (wifiDirectEnabled && !wifiGroupOwned) {
+        if (wifiDirectEnabled && !systemHotspotActive && !wifiGroupOwned) {
             restoringSharing = true;
             setupWifiP2p();
             createGroup();
@@ -462,6 +501,8 @@ public class ProxyService extends Service {
 
     @Override
     public void onDestroy() {
+        unregisterReceiver(systemHotspotReceiver);
+        directWatchdog.reset();
         LocalHotspotDebugState.clear();
         if (Build.VERSION.SDK_INT >= 33) {
             Shizuku.removeBinderReceivedListener(shizukuReceived);
@@ -506,6 +547,23 @@ public class ProxyService extends Service {
     @Override
     protected void dump(FileDescriptor descriptor, PrintWriter output, String[] args) {
         WireGuardServer.Snapshot vpn = wireGuard.snapshot();
+        output.println("system_hotspot_active=" + systemHotspotActive);
+        output.println("direct_approval_waiting=" + directWatchdog.isWaiting());
+        if (systemHotspotActive && !wifiProxyHost.isEmpty()) {
+            output.println("system_hotspot_interface=" + groupInterface);
+            output.println("system_hotspot_gateway=" + wifiProxyHost);
+            output.println("system_hotspot_proxy_port=" + wifiProxyPort());
+            output.println("system_hotspot_gateway_changed=" + systemHotspotGatewayChanged);
+        }
+        NetworkSelector networks = networkSelector;
+        if (networks != null) {
+            output.println("proxy_upstream=" + networks.proxyUpstream());
+            output.println("wireguard_upstream=" + networks.defaultTransport());
+            output.println("cellular_dun_visible=" + networks.dunVisibility());
+        }
+        output.println("tethering_upstream=" + (systemHotspot.downstreamStateKnown()
+                && !systemHotspot.establishedDownstream() && !systemHotspotActive
+                ? "down" : "unavailable_api35"));
         output.println("direct_keep_awake=" + directKeepAwakeEnabled());
         output.println("direct_keep_awake_ticks=" + directListenTicks);
         output.println("direct_keep_awake_accepted=" + directListenAccepted);
@@ -525,6 +583,181 @@ public class ProxyService extends Service {
             long age = peer.handshake > 0 ? Math.max(0, now - peer.handshake) / 1_000 : -1;
             output.println("wireguard_peer=" + peer.address + " rx=" + peer.received
                     + " tx=" + peer.sent + " handshake_age_s=" + age);
+        }
+    }
+
+    private void startWatchingSystemHotspot() {
+        IntentFilter filter = new IntentFilter(SystemHotspot.AP_ACTION);
+        filter.addAction(SystemHotspot.TETHER_ACTION);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(systemHotspotReceiver, filter, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(systemHotspotReceiver, filter);
+        }
+        // AP events are non-sticky on API 35. Read tethering's sticky state before restoring Direct.
+        Intent tether = registerReceiver(null, new IntentFilter(SystemHotspot.TETHER_ACTION));
+        if (tether != null) {
+            handleSystemHotspotEvent(tether);
+        } else {
+            refreshSystemHotspot();
+        }
+    }
+
+    private void handleSystemHotspotEvent(Intent intent) {
+        if (SystemHotspot.AP_ACTION.equals(intent.getAction())) {
+            systemHotspot.onApState(intent.getIntExtra("wifi_state", -1),
+                    intent.getIntExtra(SystemHotspot.AP_MODE, -1),
+                    intent.getStringExtra(SystemHotspot.AP_INTERFACE), localHotspotEnabled);
+        } else {
+            systemHotspot.onTetherState(
+                    intent.getStringArrayListExtra(SystemHotspot.TETHER_INTERFACES),
+                    intent.getStringArrayListExtra(SystemHotspot.LOCAL_INTERFACES));
+        }
+        refreshSystemHotspot();
+    }
+
+    private void refreshSystemHotspot() {
+        List<LocalHotspotAddressSelector.InterfaceAddress> addresses = snapshotLocalAddresses();
+        boolean active = systemHotspot.active(addresses, localHotspotEnabled);
+        mainHandler.removeCallbacks(hotspotBindRetry);
+        hotspotBindAttempts = HOTSPOT_BIND_ATTEMPTS;
+        if (active != systemHotspotActive) {
+            systemHotspotActive = active;
+            if (active) {
+                if (localHotspotEnabled || fixedHotspotClient != null) {
+                    boolean resumeDirect = hotspotExperiment.end(true);
+                    stopLocalHotspot();
+                    if (resumeDirect) setWifiDirectEnabled(true);
+                }
+                invalidateDirectRequests();
+                resetWifiGroupRecovery();
+                pendingWifiDirectPeer = "";
+                clearNativePeerNegotiationAcceptance();
+                clearLostWifiGroup();
+                wifiProxyHost = "";
+                wifiClientPrefix = "";
+                status(getString(R.string.system_hotspot_direct_paused));
+            } else {
+                closeWifiProxyServer();
+                clearGroupInfo();
+                wifiProxyHost = "";
+                wifiClientPrefix = "";
+                systemHotspotGatewayChanged = false;
+                retryDirectAfterApprovalWait();
+                resetWifiGroupRecovery();
+                // SoftAP may have disabled P2P on a single-radio phone. Recheck using the
+                // normal P2P path even if its next state broadcast has not arrived yet.
+                wifiP2pAvailable = true;
+                if (wifiDirectEnabled) {
+                    createGroup();
+                } else {
+                    inspectStartupGroupWhenIdle();
+                }
+                maybeStartFixedHotspot();
+                broadcastSnapshot();
+                updateNotification();
+            }
+        }
+        if (active) bindSystemHotspot(addresses);
+    }
+
+    private void bindSystemHotspot() {
+        if (systemHotspotActive) bindSystemHotspot(snapshotLocalAddresses());
+    }
+
+    private void bindSystemHotspot(List<LocalHotspotAddressSelector.InterfaceAddress> addresses) {
+        LocalHotspotAddressSelector.InterfaceAddress gateway = systemHotspot.gateway(addresses);
+        if (gateway == null) {
+            if (!wifiProxyHost.isEmpty()) {
+                closeWifiProxyServer();
+                wifiProxyHost = "";
+                wifiClientPrefix = "";
+                groupInterface = "";
+                broadcastSnapshot();
+                updateNotification();
+            }
+        } else {
+            if (!gateway.address.equals(wifiProxyHost) || !gateway.interfaceName.equals(groupInterface)) {
+                closeWifiProxyServer();
+                String previous = sharingPrefs.getString(PREF_LAST_SYSTEM_HOTSPOT_GATEWAY, "");
+                systemHotspotGatewayChanged |= SystemHotspot.gatewayChanged(previous, gateway.address);
+                sharingPrefs.edit().putString(PREF_LAST_SYSTEM_HOTSPOT_GATEWAY, gateway.address).apply();
+                wifiProxyHost = gateway.address;
+                wifiClientPrefix = LocalHotspotAddressSelector.clientPrefix(gateway.address);
+                groupInterface = gateway.interfaceName;
+                wireGuard.setEndpoint(gateway.address);
+                broadcastSnapshot();
+                updateNotification();
+            }
+            ensureWifiProxyServer();
+            if (wifiProxyPort() > 0) return;
+        }
+        if (--hotspotBindAttempts > 0) {
+            mainHandler.postDelayed(hotspotBindRetry, 500);
+        }
+    }
+
+    private void invalidateDirectRequests() {
+        directWatchdog.reset();
+        wifiP2pRequestGeneration++;
+        wifiGroupOperationInProgress = false;
+    }
+
+    private void retryDirectAfterApprovalWait() {
+        if (directWatchdog.isWaiting()) invalidateDirectRequests();
+    }
+
+    private void onDirectRequestTimeout() {
+        wifiP2pRequestGeneration++;
+        wifiGroupOperationInProgress = false;
+        pendingWifiDirectPeer = "";
+        clearNativePeerNegotiationAcceptance();
+        resetWifiGroupRecovery();
+        if (localHotspotPreparationPending && !systemHotspotActive) {
+            finishLocalHotspotExperiment(getString(R.string.direct_approval_waiting));
+        }
+        if (wifiDirectEnabled && !systemHotspotActive) {
+            clearLostWifiGroup();
+            wifiProxyHost = "";
+            wifiClientPrefix = "";
+            status(getString(R.string.direct_approval_waiting));
+            updateNotification();
+        }
+    }
+
+    private void readDirectGroup(WifiP2pManager.Channel channel, WifiP2pManager.GroupInfoListener listener) {
+        if (systemHotspotActive || directWatchdog.isWaiting()) return;
+        DirectRequestWatchdog.Request pending = directWatchdog.begin();
+        try {
+            wifiP2pManager.requestGroupInfo(channel, group -> {
+                if (pending.finish()) listener.onGroupInfoAvailable(group);
+            });
+        } catch (RuntimeException error) {
+            pending.finish();
+            throw error;
+        }
+    }
+
+    private interface DirectAction {
+        void send(WifiP2pManager.ActionListener listener);
+    }
+
+    private void sendDirectAction(DirectAction action, WifiP2pManager.ActionListener listener) {
+        if (systemHotspotActive || directWatchdog.isWaiting()) return;
+        DirectRequestWatchdog.Request pending = directWatchdog.begin();
+        try {
+            action.send(new WifiP2pManager.ActionListener() {
+                @Override public void onSuccess() {
+                    if (pending.finish()) listener.onSuccess();
+                }
+
+                @Override public void onFailure(int reason) {
+                    if (pending.finish()) listener.onFailure(reason);
+                }
+            });
+        } catch (RuntimeException error) {
+            pending.finish();
+            throw error;
         }
     }
 
@@ -563,8 +796,8 @@ public class ProxyService extends Service {
     }
 
     private void ensureWifiProxyServer() {
-        if ((!wifiDirectEnabled && !localHotspotEnabled)
-                || groupSsid.isEmpty()
+        if ((!systemHotspotActive && ((!wifiDirectEnabled && !localHotspotEnabled)
+                || groupSsid.isEmpty()))
                 || wifiProxyHost.isEmpty()
                 || wifiClientPrefix.isEmpty()
                 || (wifiProxyServer != null && wifiProxyServer.isRunning())) {
@@ -589,7 +822,7 @@ public class ProxyService extends Service {
             wifiProxyServer = null;
             server.close();
             if (result == HttpProxyServer.StartResult.ADDRESS_NOT_ASSIGNED
-                    && wifiDirectEnabled && !localHotspotEnabled) {
+                    && wifiDirectEnabled && !localHotspotEnabled && !systemHotspotActive) {
                 scheduleWifiDirectBindRetry();
                 return;
             }
@@ -599,7 +832,7 @@ public class ProxyService extends Service {
     }
 
     private void ensureWifiDirectProxyServer() {
-        if (!wifiDirectEnabled || localHotspotEnabled || !wifiGroupOwned
+        if (systemHotspotActive || !wifiDirectEnabled || localHotspotEnabled || !wifiGroupOwned
                 || startupWifiGroupCheckPending || wifiGroupOperationInProgress
                 || wifiDirectBindRetry != null || groupSsid.isEmpty()
                 || !WifiDirectBand.matchesFrequency(requestedWifiBand, groupFrequencyMhz)) {
@@ -690,7 +923,8 @@ public class ProxyService extends Service {
     }
 
     private void setupWifiP2p() {
-        if (!wifiDirectEnabled && !localHotspotEnabled && !startupWifiGroupCheckPending) {
+        if (systemHotspotActive
+                || (!wifiDirectEnabled && !localHotspotEnabled && !startupWifiGroupCheckPending)) {
             return;
         }
         if (p2pReceiver == null) {
@@ -711,8 +945,8 @@ public class ProxyService extends Service {
                         return;
                     }
                     wifiP2pChannel = null;
-                    wifiGroupOperationInProgress = false;
-                    if (wifiDirectEnabled && !localHotspotEnabled) {
+                    invalidateDirectRequests();
+                    if (wifiDirectEnabled && !localHotspotEnabled && !systemHotspotActive) {
                         onWifiP2pUnavailable();
                         scheduleWifiGroupRecovery();
                     }
@@ -764,21 +998,21 @@ public class ProxyService extends Service {
     private void handleWifiP2pState(int state) {
         if (state == WifiP2pManager.WIFI_P2P_STATE_DISABLED && wifiP2pAvailable) {
             wifiP2pAvailable = false;
-            wifiP2pRequestGeneration++;
-            wifiGroupOperationInProgress = false;
+            invalidateDirectRequests();
             resetWifiGroupRecovery();
-            if (wifiDirectEnabled && !localHotspotEnabled) {
+            if (wifiDirectEnabled && !localHotspotEnabled && !systemHotspotActive) {
                 onWifiP2pUnavailable();
             }
         } else if (state == WifiP2pManager.WIFI_P2P_STATE_ENABLED && !wifiP2pAvailable) {
             wifiP2pAvailable = true;
+            retryDirectAfterApprovalWait();
             scheduleWifiGroupRecovery();
         }
     }
 
     private boolean isCurrentP2pRequest(WifiP2pManager.Channel channel, int generation) {
         return channel == wifiP2pChannel && generation == wifiP2pRequestGeneration
-                && wifiP2pAvailable;
+                && wifiP2pAvailable && !systemHotspotActive && !directWatchdog.isWaiting();
     }
 
     private void onWifiP2pUnavailable() {
@@ -788,6 +1022,11 @@ public class ProxyService extends Service {
     }
 
     private void inviteWifiDirectPeer(String address, boolean renegotiate) {
+        if (systemHotspotActive) {
+            status(getString(R.string.system_hotspot_direct_paused));
+            return;
+        }
+        retryDirectAfterApprovalWait();
         if (!wifiDirectEnabled) {
             status("Cannot invite Wi-Fi Direct peer while the group is stopped");
             return;
@@ -814,7 +1053,7 @@ public class ProxyService extends Service {
 
     private void removeOwnedGroupForNativePeerNegotiation() {
         try {
-            wifiP2pManager.requestGroupInfo(wifiP2pChannel, group -> {
+            readDirectGroup(wifiP2pChannel, group -> {
                 if (group == null) {
                     cancelPendingNativePeerConnection();
                     return;
@@ -827,8 +1066,7 @@ public class ProxyService extends Service {
                 wifiGroupOperationInProgress = true;
                 closeWifiProxyServer();
                 status("Removing current Wi-Fi Direct group for native peer negotiation");
-                wifiP2pManager.removeGroup(
-                        wifiP2pChannel,
+                sendDirectAction(listener -> wifiP2pManager.removeGroup(wifiP2pChannel, listener),
                         new WifiP2pManager.ActionListener() {
                             @Override
                             public void onSuccess() {
@@ -878,7 +1116,7 @@ public class ProxyService extends Service {
             }
         };
         try {
-            wifiP2pManager.cancelConnect(wifiP2pChannel, listener);
+            sendDirectAction(result -> wifiP2pManager.cancelConnect(wifiP2pChannel, result), listener);
         } catch (SecurityException ex) {
             wifiGroupOperationInProgress = false;
             pendingWifiDirectPeer = "";
@@ -900,7 +1138,7 @@ public class ProxyService extends Service {
     }
 
     private void discoverPendingWifiDirectPeer() {
-        if (pendingWifiDirectPeer.isEmpty()
+        if (systemHotspotActive || directWatchdog.isWaiting() || pendingWifiDirectPeer.isEmpty()
                 || wifiP2pManager == null
                 || wifiP2pChannel == null) {
             return;
@@ -908,7 +1146,8 @@ public class ProxyService extends Service {
         String normalized = pendingWifiDirectPeer;
         status("Discovering native Wi-Fi Direct peer " + normalized);
         try {
-            wifiP2pManager.discoverPeers(wifiP2pChannel, new WifiP2pManager.ActionListener() {
+            sendDirectAction(listener -> wifiP2pManager.discoverPeers(wifiP2pChannel, listener),
+                    new WifiP2pManager.ActionListener() {
                 @Override
                 public void onSuccess() {
                     status("Native Wi-Fi Direct peer discovery accepted");
@@ -933,14 +1172,15 @@ public class ProxyService extends Service {
     }
 
     private void requestPendingWifiDirectPeer() {
-        if (pendingWifiDirectPeer.isEmpty()
+        if (systemHotspotActive || directWatchdog.isWaiting() || pendingWifiDirectPeer.isEmpty()
                 || wifiP2pManager == null
                 || wifiP2pChannel == null) {
             return;
         }
+        DirectRequestWatchdog.Request pending = directWatchdog.begin();
         try {
             wifiP2pManager.requestPeers(wifiP2pChannel, peers -> {
-                if (pendingWifiDirectPeer.isEmpty()) {
+                if (!pending.finish() || pendingWifiDirectPeer.isEmpty()) {
                     return;
                 }
                 for (WifiP2pDevice peer : peers.getDeviceList()) {
@@ -954,22 +1194,26 @@ public class ProxyService extends Service {
                 status("Native Wi-Fi Direct peer not visible yet");
             });
         } catch (SecurityException ex) {
+            pending.finish();
             pendingWifiDirectPeer = "";
             status("Cannot inspect native Wi-Fi Direct peers; permission missing");
         } catch (RuntimeException ex) {
+            pending.finish();
             pendingWifiDirectPeer = "";
             status("Cannot inspect native Wi-Fi Direct peers: " + ex.getMessage());
         }
     }
 
     private void connectWifiDirectPeer(WifiP2pDevice peer) {
+        if (systemHotspotActive || directWatchdog.isWaiting()) return;
         String address = pendingWifiDirectPeer;
         pendingWifiDirectPeer = "";
         WifiP2pConfig config = buildNativePeerConfig(peer.deviceAddress);
         markNativePeerNegotiationAccepted(address);
         status("Inviting native Wi-Fi Direct peer " + address);
         try {
-            wifiP2pManager.connect(wifiP2pChannel, config, new WifiP2pManager.ActionListener() {
+            sendDirectAction(listener -> wifiP2pManager.connect(wifiP2pChannel, config, listener),
+                    new WifiP2pManager.ActionListener() {
                 @Override
                 public void onSuccess() {
                     status("Native Wi-Fi Direct peer invitation accepted");
@@ -1057,6 +1301,7 @@ public class ProxyService extends Service {
 
     private void clearWifiReceiver() {
         directKeepAwake.stop();
+        invalidateDirectRequests();
         wifiP2pChannelGeneration++;
         wifiP2pAvailable = true;
         if (p2pReceiver != null) {
@@ -1071,7 +1316,7 @@ public class ProxyService extends Service {
     }
 
     private void removeWifiGroupBestEffort() {
-        if (!wifiGroupOwned || wifiP2pManager == null || wifiP2pChannel == null) {
+        if (systemHotspotActive || !wifiGroupOwned || wifiP2pManager == null || wifiP2pChannel == null) {
             return;
         }
         setWifiGroupOwned(false);
@@ -1090,6 +1335,7 @@ public class ProxyService extends Service {
         wifiNativePeerReconnectEnabled = false;
         pendingWifiDirectPeer = "";
         cancelWifiDirectClientDropRecovery();
+        if (systemHotspotActive) return;
         wifiGroupOperationInProgress = false;
         removeWifiGroupBestEffort();
         setWifiGroupOwned(false);
@@ -1119,7 +1365,7 @@ public class ProxyService extends Service {
     }
 
     private void maybeStartFixedHotspot() {
-        if (!fixedHotspotRequested() || fixedHotspotClient != null) return;
+        if (systemHotspotActive || !fixedHotspotRequested() || fixedHotspotClient != null) return;
         switch (FixedHotspotAccess.current()) {
             case UNSUPPORTED:
                 failFixedHotspot(R.string.fixed_hotspot_unsupported);
@@ -1154,7 +1400,7 @@ public class ProxyService extends Service {
     }
 
     private void prepareFixedHotspot() {
-        if (fixedHotspotClient == null || !fixedHotspotRequested()) return;
+        if (systemHotspotActive || fixedHotspotClient == null || !fixedHotspotRequested()) return;
         if (wifiGroupOperationInProgress || wifiNativePeerNegotiationAccepted
                 || !pendingWifiDirectPeer.isEmpty()) {
             mainHandler.postDelayed(prepareFixedHotspotWhenIdle, 500);
@@ -1209,7 +1455,7 @@ public class ProxyService extends Service {
     }
 
     private void prepareLocalHotspot() {
-        if (!localHotspotEnabled
+        if (systemHotspotActive || !localHotspotEnabled
                 || !localHotspotStartAuthorized
                 || localHotspotPreparationPending
                 || localHotspotStartPending
@@ -1225,7 +1471,7 @@ public class ProxyService extends Service {
             return;
         }
         try {
-            wifiP2pManager.requestGroupInfo(wifiP2pChannel, group -> {
+            readDirectGroup(wifiP2pChannel, group -> {
                 if (!localHotspotEnabled || generation != localHotspotGeneration) {
                     return;
                 }
@@ -1252,7 +1498,8 @@ public class ProxyService extends Service {
 
     private void removeOwnedWifiGroupForLocalHotspot(int generation) {
         try {
-            wifiP2pManager.removeGroup(wifiP2pChannel, new WifiP2pManager.ActionListener() {
+            sendDirectAction(listener -> wifiP2pManager.removeGroup(wifiP2pChannel, listener),
+                    new WifiP2pManager.ActionListener() {
                 @Override
                 public void onSuccess() {
                     if (generation == localHotspotGeneration) {
@@ -1301,7 +1548,7 @@ public class ProxyService extends Service {
 
     @TargetApi(26)
     private void startLocalHotspot() {
-        if (!localHotspotEnabled
+        if (systemHotspotActive || !localHotspotEnabled
                 || !localHotspotStartAuthorized
                 || localHotspotStartPending
                 || hasLocalHotspotReservation()) {
@@ -1514,7 +1761,7 @@ public class ProxyService extends Service {
     private void stopLocalHotspot(boolean closeFixedClient) {
         setLocalHotspotEnabled(false);
         closeLocalHotspotReservation(closeFixedClient);
-        if (!wifiDirectEnabled) {
+        if (!wifiDirectEnabled && !systemHotspotActive) {
             closeWifiProxyServer();
             clearGroupInfo();
             wifiProxyHost = "";
@@ -1667,7 +1914,8 @@ public class ProxyService extends Service {
     }
 
     private void inspectStartupGroupWhenIdle() {
-        if (!startupWifiGroupCheckPending || wifiDirectEnabled || localHotspotEnabled) {
+        if (systemHotspotActive || !startupWifiGroupCheckPending
+                || wifiDirectEnabled || localHotspotEnabled) {
             return;
         }
         SharedPreferences preferences = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
@@ -1685,7 +1933,8 @@ public class ProxyService extends Service {
     }
 
     private void createGroup() {
-        if ((!wifiDirectEnabled && !startupWifiGroupCheckPending)
+        if (systemHotspotActive || directWatchdog.isWaiting()
+                || (!wifiDirectEnabled && !startupWifiGroupCheckPending)
                 || !wifiP2pAvailable || wifiGroupOperationInProgress) {
             return;
         }
@@ -1700,7 +1949,7 @@ public class ProxyService extends Service {
         int generation = wifiP2pRequestGeneration;
         try {
             wifiGroupOperationInProgress = true;
-            wifiP2pManager.requestGroupInfo(channel, group -> {
+            readDirectGroup(channel, group -> {
                 if (!isCurrentP2pRequest(channel, generation)) {
                     return;
                 }
@@ -1709,6 +1958,7 @@ public class ProxyService extends Service {
                     handleExistingGroup(group);
                     return;
                 }
+                if (wifiGroupOwned) clearLostWifiGroup();
                 completeStartupGroupCheck();
                 if (wifiDirectEnabled) {
                     reconnectRememberedNativePeerOrCreateGroup(true);
@@ -1725,6 +1975,7 @@ public class ProxyService extends Service {
     }
 
     private void reconnectRememberedNativePeerOrCreateGroup(boolean retryAfterBusy) {
+        if (systemHotspotActive || directWatchdog.isWaiting()) return;
         if (!wifiNativePeerReconnectEnabled) {
             createGroupInternal(retryAfterBusy);
             return;
@@ -1740,7 +1991,8 @@ public class ProxyService extends Service {
     }
 
     private void createGroupInternal(boolean retryAfterBusy) {
-        if (!wifiDirectEnabled || !wifiP2pAvailable || wifiGroupOperationInProgress
+        if (systemHotspotActive || directWatchdog.isWaiting()
+                || !wifiDirectEnabled || !wifiP2pAvailable || wifiGroupOperationInProgress
                 || wifiP2pManager == null || wifiP2pChannel == null) {
             return;
         }
@@ -1779,9 +2031,10 @@ public class ProxyService extends Service {
             wifiGroupCreationAccepted = false;
             clearNativePeerNegotiationAcceptance();
             if (WifiDirectBand.supportsSelection()) {
-                wifiP2pManager.createGroup(wifiP2pChannel, buildWifiP2pConfig(), listener);
+                WifiP2pConfig config = buildWifiP2pConfig();
+                sendDirectAction(result -> wifiP2pManager.createGroup(channel, config, result), listener);
             } else {
-                wifiP2pManager.createGroup(wifiP2pChannel, listener);
+                sendDirectAction(result -> wifiP2pManager.createGroup(channel, result), listener);
             }
         } catch (SecurityException ex) {
             wifiGroupOperationInProgress = false;
@@ -1830,7 +2083,7 @@ public class ProxyService extends Service {
     }
 
     private void recreateWifiDirectGroup(String reason) {
-        if (wifiGroupOperationInProgress) {
+        if (systemHotspotActive || directWatchdog.isWaiting() || wifiGroupOperationInProgress) {
             return;
         }
         cancelWifiDirectClientDropRecovery();
@@ -1841,7 +2094,8 @@ public class ProxyService extends Service {
         WifiP2pManager.Channel channel = wifiP2pChannel;
         int generation = wifiP2pRequestGeneration;
         try {
-            wifiP2pManager.removeGroup(channel, new WifiP2pManager.ActionListener() {
+            sendDirectAction(listener -> wifiP2pManager.removeGroup(channel, listener),
+                    new WifiP2pManager.ActionListener() {
                 @Override
                 public void onSuccess() {
                     if (isCurrentP2pRequest(channel, generation)) {
@@ -1872,7 +2126,7 @@ public class ProxyService extends Service {
                 return;
             }
             try {
-                wifiP2pManager.requestGroupInfo(channel, group -> {
+                readDirectGroup(channel, group -> {
                     if (!isCurrentP2pRequest(channel, generation)) {
                         return;
                     }
@@ -1921,7 +2175,7 @@ public class ProxyService extends Service {
         WifiP2pManager.Channel channel = wifiP2pChannel;
         int generation = wifiP2pRequestGeneration;
         try {
-            wifiP2pManager.requestGroupInfo(channel, group -> {
+            readDirectGroup(channel, group -> {
                 if (!wifiDirectEnabled || !isCurrentP2pRequest(channel, generation)) {
                     return;
                 }
@@ -1941,7 +2195,8 @@ public class ProxyService extends Service {
     }
 
     private boolean canRecoverWifiGroup() {
-        return wifiDirectEnabled && !localHotspotEnabled && wifiP2pAvailable
+        return !systemHotspotActive && !directWatchdog.isWaiting()
+                && wifiDirectEnabled && !localHotspotEnabled && wifiP2pAvailable
                 && !wifiGroupOwned && !wifiGroupOperationInProgress
                 && !wifiNativePeerNegotiationAccepted && pendingWifiDirectPeer.isEmpty();
     }
@@ -1973,7 +2228,7 @@ public class ProxyService extends Service {
     }
 
     private void requestGroupInfo() {
-        if (!wifiP2pAvailable) {
+        if (systemHotspotActive || directWatchdog.isWaiting() || !wifiP2pAvailable) {
             return;
         }
         if (wifiDirectEnabled && startupWifiGroupCheckPending) {
@@ -1986,7 +2241,7 @@ public class ProxyService extends Service {
         WifiP2pManager.Channel channel = wifiP2pChannel;
         int generation = wifiP2pRequestGeneration;
         try {
-            wifiP2pManager.requestGroupInfo(channel, group -> {
+            readDirectGroup(channel, group -> {
                 if (isCurrentP2pRequest(channel, generation)) {
                     publishGroupInfo(group);
                 }
@@ -2000,8 +2255,8 @@ public class ProxyService extends Service {
     }
 
     private void publishGroupInfo(WifiP2pGroup group) {
-        if (!wifiDirectEnabled || startupWifiGroupCheckPending || wifiGroupOperationInProgress
-                || !wifiP2pAvailable || localHotspotEnabled) {
+        if (systemHotspotActive || !wifiDirectEnabled || startupWifiGroupCheckPending
+                || wifiGroupOperationInProgress || !wifiP2pAvailable || localHotspotEnabled) {
             return;
         }
         if (group == null) {
@@ -2203,7 +2458,8 @@ public class ProxyService extends Service {
     }
 
     private boolean waitingForDirectClient(int generation) {
-        return generation == wifiClientRecoveryGeneration && wifiDirectEnabled
+        return !systemHotspotActive && !directWatchdog.isWaiting()
+                && generation == wifiClientRecoveryGeneration && wifiDirectEnabled
                 && !wifiGroupOperationInProgress && wifiGroupOwned
                 && wifiGroupClientCount == 0 && wifiP2pAvailable;
     }
@@ -2219,7 +2475,7 @@ public class ProxyService extends Service {
         WifiP2pManager.Channel channel = wifiP2pChannel;
         int requestGeneration = wifiP2pRequestGeneration;
         try {
-            wifiP2pManager.requestGroupInfo(channel, group -> {
+            readDirectGroup(channel, group -> {
                 if (!waitingForDirectClient(generation) || wifiNativePeerReconnectEnabled
                         || !isCurrentP2pRequest(channel, requestGeneration)) {
                     return;
@@ -2355,14 +2611,16 @@ public class ProxyService extends Service {
         String text = modeLabel() + ": " + proxySummary() + " egress " + egressSummary();
         if (fixedHotspotIssue != 0) text = getString(fixedHotspotIssue) + "\n" + text;
         WireGuardServer.Snapshot vpn = wireGuard.snapshot();
-        if ((wifiDirectEnabled || hotspotExperiment.isSelected())
+        if ((wifiDirectEnabled || systemHotspotActive || hotspotExperiment.isSelected())
                 && vpn.status == WireGuardServer.Status.READY) {
             text += " · " + getString(R.string.wireguard_notification,
                     vpn.peers.size(), android.text.format.Formatter.formatShortFileSize(this, vpn.traffic));
         }
-        if (wifiDirectEnabled) {
+        if (wifiDirectEnabled && !systemHotspotActive) {
             text += "\n" + wifiDirectLockStatus();
         }
+        int directStatus = directStatusMessage();
+        if (directStatus != 0) text = getString(directStatus) + "\n" + text;
         if (!wireGuardOffHint.isEmpty()) {
             text = wireGuardOffHint + "\n" + text;
         }
@@ -2371,6 +2629,12 @@ public class ProxyService extends Service {
             return getString(R.string.direct_screen_off_join_notification) + "\n" + text;
         }
         return text;
+    }
+
+    private int directStatusMessage() {
+        if (systemHotspotActive) return R.string.system_hotspot_direct_paused;
+        if (directWatchdog.isWaiting() && wifiDirectEnabled) return R.string.direct_approval_waiting;
+        return 0;
     }
 
     private String egressSummary() {
@@ -2435,6 +2699,11 @@ public class ProxyService extends Service {
 
     private void putSnapshotExtras(Intent intent) {
         intent.putExtra(ProxyActions.EXTRA_MODE, modeLabel());
+        intent.putExtra(ProxyActions.EXTRA_SYSTEM_HOTSPOT_ACTIVE, systemHotspotActive);
+        intent.putExtra(ProxyActions.EXTRA_SYSTEM_HOTSPOT_GATEWAY,
+                systemHotspotActive ? wifiProxyHost : "");
+        intent.putExtra(ProxyActions.EXTRA_SYSTEM_HOTSPOT_GATEWAY_CHANGED, systemHotspotGatewayChanged);
+        intent.putExtra(ProxyActions.EXTRA_DIRECT_STATUS, directStatusMessage());
         intent.putExtra(ProxyActions.EXTRA_WIREGUARD_OFF_HINT, wireGuardOffHint);
         intent.putExtra(ProxyActions.EXTRA_PROXY_STATUS, proxySummary());
         intent.putExtra(ProxyActions.EXTRA_PROXY_PORT, usbProxyPort());
@@ -2576,6 +2845,9 @@ public class ProxyService extends Service {
         } else {
             primaryMode = ProxyActions.MODE_USB;
         }
+        if (systemHotspotActive || directWatchdog.isWaiting()) {
+            return usbProxyEnabled ? primaryMode + " + " + wifiTransportLabel() : wifiTransportLabel();
+        }
         if (!wifiDirectEnabled && !localHotspotEnabled) {
             return primaryMode;
         }
@@ -2592,6 +2864,8 @@ public class ProxyService extends Service {
     }
 
     private String wifiTransportLabel() {
+        if (systemHotspotActive) return getString(R.string.system_hotspot_title);
+        if (directWatchdog.isWaiting() && wifiDirectEnabled) return "Wi-Fi";
         if (localHotspotEnabled) {
             return ProxyActions.MODE_LOCAL_HOTSPOT;
         }
@@ -2602,7 +2876,8 @@ public class ProxyService extends Service {
     }
 
     private String linuxTarget() {
-        if (wifiDirectEnabled || localHotspotEnabled) {
+        if (!systemHotspotActive && !directWatchdog.isWaiting()
+                && (wifiDirectEnabled || localHotspotEnabled)) {
             return wifiTarget();
         }
         if (currentMode == Mode.PRODUCT_USB) {
@@ -2791,7 +3066,8 @@ public class ProxyService extends Service {
     }
 
     private boolean directKeepAwakeGroupReady() {
-        return wifiDirectEnabled && wifiGroupOwned && wifiP2pChannel != null
+        return !systemHotspotActive && !directWatchdog.isWaiting()
+                && wifiDirectEnabled && wifiGroupOwned && wifiP2pChannel != null
                 && wifiP2pAvailable && !localHotspotEnabled
                 && !wifiGroupOperationInProgress && !wifiNativePeerNegotiationAccepted
                 && pendingWifiDirectPeer.isEmpty();
@@ -2823,7 +3099,7 @@ public class ProxyService extends Service {
         directListenLock.acquire(4_000);
         mainHandler.postDelayed(directListenTimeout, 1_000);
         try {
-            wifiP2pManager.requestGroupInfo(channel, group -> {
+            readDirectGroup(channel, group -> {
                 if (generation != directListenGeneration || channel != wifiP2pChannel) {
                     return;
                 }
@@ -2845,7 +3121,8 @@ public class ProxyService extends Service {
         mainHandler.postDelayed(directListenTimeout, WifiDirectKeepAwake.LISTEN_MILLIS);
         directListenTicks++;
         try {
-            wifiP2pManager.startListening(channel, new WifiP2pManager.ActionListener() {
+            sendDirectAction(listener -> wifiP2pManager.startListening(channel, listener),
+                    new WifiP2pManager.ActionListener() {
                 @Override
                 public void onSuccess() {
                     directListenAccepted++;
@@ -2872,7 +3149,8 @@ public class ProxyService extends Service {
         mainHandler.removeCallbacks(directListenTimeout);
         WifiP2pManager.Channel channel = directListenChannel;
         directListenChannel = null;
-        if (Build.VERSION.SDK_INT >= 33 && channel != null && channel == wifiP2pChannel) {
+        if (!systemHotspotActive && !directWatchdog.isWaiting() && Build.VERSION.SDK_INT >= 33
+                && channel != null && channel == wifiP2pChannel) {
             try {
                 wifiP2pManager.stopListening(channel, new SimpleActionListener("Direct keep-awake stop"));
             } catch (RuntimeException exception) {

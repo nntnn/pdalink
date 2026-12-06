@@ -78,6 +78,29 @@ final class LocalHotspotAddressSelector {
         return selected;
     }
 
+    static InterfaceAddress systemHotspot(List<InterfaceAddress> addresses, String verifiedInterface,
+                                         List<String> localOnly) {
+        InterfaceAddress selected = null;
+        for (InterfaceAddress candidate : addresses) {
+            if (localOnly.contains(candidate.interfaceName) || !isPrivateIpv4(candidate.address)
+                    || isExcludedInterface(candidate.interfaceName)) {
+                continue;
+            }
+            if (verifiedInterface != null) {
+                if (verifiedInterface.equals(candidate.interfaceName)) return candidate;
+            } else if (isSoftApInterface(candidate.interfaceName)
+                    && (selected == null || interfaceRank(candidate) < interfaceRank(selected))) {
+                selected = candidate;
+            }
+        }
+        return selected;
+    }
+
+    static boolean isSoftApInterface(String iface) {
+        String name = normalizeName(iface);
+        return name.startsWith("swlan") || name.startsWith("softap") || name.startsWith("ap_br_");
+    }
+
     static String clientPrefix(String ipv4) {
         int lastDot = ipv4 == null ? -1 : ipv4.lastIndexOf('.');
         return lastDot <= 0 ? "" : ipv4.substring(0, lastDot + 1);

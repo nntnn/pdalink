@@ -5,6 +5,8 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.LinkProperties;
+import android.os.Build;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -13,6 +15,8 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 final class NetworkSelector implements Closeable {
     interface StatusSink {
@@ -28,15 +32,54 @@ final class NetworkSelector implements Closeable {
     private final ConnectivityManager connectivityManager;
     private final StatusSink statusSink;
     private ConnectivityManager.NetworkCallback callback;
+    private ConnectivityManager.NetworkCallback defaultCallback;
+    private ConnectivityManager.NetworkCallback dunCallback;
+    private final Set<Network> visibleDun = ConcurrentHashMap.newKeySet();
     private volatile Network cellularNetwork;
-    private volatile String egress = "default fallback";
+    private volatile String proxyUpstream = "unused";
 
     NetworkSelector(Context context, StatusSink statusSink) {
         this.connectivityManager = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
         this.statusSink = statusSink;
     }
 
-    void start() {
+    void start(Runnable networkChanged) {
+        if (Build.VERSION.SDK_INT >= 24) {
+            defaultCallback = new ConnectivityManager.NetworkCallback() {
+                @Override public void onLinkPropertiesChanged(Network network, LinkProperties links) {
+                    networkChanged.run();
+                }
+
+                @Override public void onLost(Network network) {
+                    networkChanged.run();
+                }
+            };
+            try {
+                connectivityManager.registerDefaultNetworkCallback(defaultCallback);
+            } catch (RuntimeException ignored) {
+                defaultCallback = null;
+            }
+        }
+        dunCallback = new ConnectivityManager.NetworkCallback() {
+            @Override public void onAvailable(Network network) {
+                visibleDun.add(network);
+            }
+
+            @Override public void onLost(Network network) {
+                visibleDun.remove(network);
+            }
+        };
+        try {
+            // A listen observes matching networks. It does not request a DUN connection.
+            connectivityManager.registerNetworkCallback(new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_DUN)
+                    .build(), dunCallback);
+        } catch (RuntimeException ignored) {
+            dunCallback = null;
+        }
+
         NetworkRequest request = new NetworkRequest.Builder()
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
@@ -71,7 +114,7 @@ final class NetworkSelector implements Closeable {
         Network network = cellularNetwork;
         try {
             Socket socket = openWithNetwork(network, host, port);
-            egress = "cellular";
+            proxyUpstream = "cellular";
             return socket;
         } catch (IOException ex) {
             if (network != null && !shouldRetryOnDefaultNetwork(ex)) {
@@ -82,11 +125,13 @@ final class NetworkSelector implements Closeable {
             }
             statusSink.status("Cellular egress failed; using default network: " + ex.getMessage());
         }
-        egress = "default fallback";
         if (cellularNetwork == null) {
             statusSink.status("No active cellular network; using default egress");
         }
-        return openWithDefaultNetwork(host, port);
+        String fallback = defaultTransport();
+        Socket socket = openWithDefaultNetwork(host, port);
+        proxyUpstream = fallback;
+        return socket;
     }
 
     static boolean shouldRetryOnDefaultNetwork(IOException ex) {
@@ -96,7 +141,30 @@ final class NetworkSelector implements Closeable {
     }
 
     String getEgress() {
-        return egress == null ? "default fallback" : egress;
+        return "unused".equals(proxyUpstream)
+                ? (cellularNetwork == null ? "default fallback" : "cellular")
+                : proxyUpstream;
+    }
+
+    String proxyUpstream() {
+        return proxyUpstream;
+    }
+
+    String dunVisibility() {
+        if (dunCallback == null) return "unavailable";
+        return visibleDun.isEmpty() ? "not_observed" : "present";
+    }
+
+    String defaultTransport() {
+        Network network = connectivityManager.getActiveNetwork();
+        if (network == null) return "none";
+        NetworkCapabilities caps = connectivityManager.getNetworkCapabilities(network);
+        if (caps == null) return "none";
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return "vpn";
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return "wifi";
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return "cellular";
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return "ethernet";
+        return "other";
     }
 
     private Socket openWithNetwork(Network network, String host, int port) throws IOException {
@@ -161,12 +229,19 @@ final class NetworkSelector implements Closeable {
 
     @Override
     public void close() {
-        if (callback != null) {
-            try {
-                connectivityManager.unregisterNetworkCallback(callback);
-            } catch (RuntimeException ignored) {
-            }
-            callback = null;
+        unregister(callback);
+        unregister(defaultCallback);
+        unregister(dunCallback);
+        callback = null;
+        defaultCallback = null;
+        dunCallback = null;
+    }
+
+    private void unregister(ConnectivityManager.NetworkCallback registered) {
+        if (registered == null) return;
+        try {
+            connectivityManager.unregisterNetworkCallback(registered);
+        } catch (RuntimeException ignored) {
         }
     }
 }

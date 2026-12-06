@@ -20,6 +20,10 @@ final class ProxyUiState {
     final String wifiTransport;
     final String wifiSecurity;
     final String wifiDirectLockStatus;
+    final boolean systemHotspotActive;
+    final String systemHotspotGateway;
+    final boolean systemHotspotGatewayChanged;
+    final int directStatus;
     final boolean wifiGroupOwned;
     final int wifiGroupClientCount;
     final String wifiGroupClientAddress;
@@ -45,6 +49,10 @@ final class ProxyUiState {
         wifiTransport = valueOrDefault(builder.wifiTransport, "Wi-Fi");
         wifiSecurity = valueOrDefault(builder.wifiSecurity, "not active");
         wifiDirectLockStatus = valueOrDefault(builder.wifiDirectLockStatus, "");
+        systemHotspotActive = builder.systemHotspotActive;
+        systemHotspotGateway = valueOrDefault(builder.systemHotspotGateway, "");
+        systemHotspotGatewayChanged = builder.systemHotspotGatewayChanged;
+        directStatus = builder.directStatus;
         wifiGroupOwned = builder.wifiGroupOwned;
         wifiGroupClientCount = Math.max(0, builder.wifiGroupClientCount);
         wifiGroupClientAddress = valueOrDefault(builder.wifiGroupClientAddress, "");
@@ -73,7 +81,7 @@ final class ProxyUiState {
     }
 
     boolean isWifiActive() {
-        return isWifiDirectActive() || isLocalHotspotActive();
+        return isWifiDirectActive() || isLocalHotspotActive() || systemHotspotActive;
     }
 
     boolean hasError() {
@@ -106,7 +114,7 @@ final class ProxyUiState {
     }
 
     String wifiClientSummary() {
-        if (isLocalHotspotActive()) {
+        if (isLocalHotspotActive() || systemHotspotActive) {
             return "unavailable";
         }
         if (isWifiDirectActive()) {
@@ -171,6 +179,10 @@ final class ProxyUiState {
         private String wifiTransport;
         private String wifiSecurity;
         private String wifiDirectLockStatus = "";
+        private boolean systemHotspotActive;
+        private String systemHotspotGateway;
+        private boolean systemHotspotGatewayChanged;
+        private int directStatus;
         private boolean wifiGroupOwned;
         private int wifiGroupClientCount;
         private String wifiGroupClientAddress;
@@ -195,6 +207,10 @@ final class ProxyUiState {
         Builder wifiTransport(String value) { wifiTransport = value; return this; }
         Builder wifiSecurity(String value) { wifiSecurity = value; return this; }
         Builder wifiDirectLockStatus(String value) { wifiDirectLockStatus = value; return this; }
+        Builder systemHotspotActive(boolean value) { systemHotspotActive = value; return this; }
+        Builder systemHotspotGateway(String value) { systemHotspotGateway = value; return this; }
+        Builder systemHotspotGatewayChanged(boolean value) { systemHotspotGatewayChanged = value; return this; }
+        Builder directStatus(int value) { directStatus = value; return this; }
         Builder wifiGroupOwned(boolean value) { wifiGroupOwned = value; return this; }
         Builder wifiGroupClientCount(int value) { wifiGroupClientCount = value; return this; }
         Builder wifiGroupClientAddress(String value) {

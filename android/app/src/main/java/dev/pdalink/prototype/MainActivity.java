@@ -709,31 +709,60 @@ public class MainActivity extends Activity {
     }
 
     private void renderClientlessSetup(ProxyUiState state) {
-        boolean hotspot = state.isLocalHotspotActive() && fixedHotspotActive;
-        boolean ready = ((state.isWifiDirectActive() && state.wifiGroupOwned) || hotspot)
+        boolean systemHotspot = state.systemHotspotActive;
+        boolean fixedHotspot = state.isLocalHotspotActive() && fixedHotspotActive;
+        boolean wifiQrReady = ((state.isWifiDirectActive() && state.wifiGroupOwned) || fixedHotspot)
                 && state.hasWifiCredentials() && !state.passphrase.isEmpty();
-        ((TextView) findViewById(R.id.wireguard_instructions)).setText(hotspot
-                ? R.string.experimental_hotspot_wg_instructions : R.string.wireguard_instructions);
-        ((TextView) findViewById(R.id.wireguard_ondemand_qr_note)).setText(hotspot
+        boolean pacReady = (wifiQrReady || systemHotspot) && state.hasWifiTarget();
+        int systemVisibility = systemHotspot ? View.VISIBLE : View.GONE;
+        ((TextView) findViewById(R.id.wireguard_title)).setText(systemHotspot
+                ? R.string.system_hotspot_title : R.string.wireguard_title);
+        findViewById(R.id.system_hotspot_settings).setVisibility(systemVisibility);
+        findViewById(R.id.system_hotspot_outside_tunnel).setVisibility(systemVisibility);
+        TextView hotspotEndpoint = findViewById(R.id.system_hotspot_endpoint);
+        hotspotEndpoint.setVisibility(systemVisibility);
+        if (systemHotspot) {
+            hotspotEndpoint.setText(state.systemHotspotGateway.isEmpty()
+                    ? getString(R.string.system_hotspot_waiting_gateway)
+                    : getString(R.string.experimental_hotspot_endpoint,
+                            state.systemHotspotGateway, WireGuardServer.PORT));
+        }
+        findViewById(R.id.system_hotspot_gateway_changed).setVisibility(
+                systemHotspot && state.systemHotspotGatewayChanged ? View.VISIBLE : View.GONE);
+        int wireGuardInstructions = R.string.wireguard_instructions;
+        if (systemHotspot) {
+            wireGuardInstructions = R.string.system_hotspot_wg_setup;
+        } else if (fixedHotspot) {
+            wireGuardInstructions = R.string.experimental_hotspot_wg_instructions;
+        }
+        ((TextView) findViewById(R.id.wireguard_instructions)).setText(wireGuardInstructions);
+        ((TextView) findViewById(R.id.wireguard_ondemand_ios)).setText(systemHotspot
+                ? R.string.system_hotspot_ondemand : R.string.wireguard_ondemand_ios);
+        TextView qrNote = findViewById(R.id.wireguard_ondemand_qr_note);
+        qrNote.setVisibility(systemHotspot ? View.GONE : View.VISIBLE);
+        qrNote.setText(fixedHotspot
                 ? R.string.experimental_hotspot_qr_note : R.string.wireguard_ondemand_qr_note);
-        int directGuidanceVisibility = hotspot ? View.GONE : View.VISIBLE;
+        int directGuidanceVisibility = fixedHotspot || systemHotspot ? View.GONE : View.VISIBLE;
         findViewById(R.id.clientless_wifi_screen_off_guidance).setVisibility(directGuidanceVisibility);
         findViewById(R.id.clientless_wireguard_screen_off_guidance)
                 .setVisibility(directGuidanceVisibility);
         findViewById(R.id.wireguard_ondemand_screen_off_guidance)
                 .setVisibility(directGuidanceVisibility);
         updateWireGuardAddButton(wireGuard.snapshot());
-        boolean pacReady = ready && state.hasWifiTarget();
-        findViewById(R.id.clientless_wifi_card).setVisibility(ready ? View.VISIBLE : View.GONE);
-        findViewById(R.id.wireguard_ondemand_network).setVisibility(ready ? View.VISIBLE : View.GONE);
+        findViewById(R.id.clientless_wifi_card).setVisibility(wifiQrReady ? View.VISIBLE : View.GONE);
+        findViewById(R.id.wireguard_ondemand_network).setVisibility(wifiQrReady ? View.VISIBLE : View.GONE);
         findViewById(R.id.clientless_pac_card).setVisibility(pacReady ? View.VISIBLE : View.GONE);
         findViewById(R.id.clientless_pac_steps).setVisibility(pacReady ? View.VISIBLE : View.GONE);
         TextView status = findViewById(R.id.clientless_status);
         Button start = findViewById(R.id.clientless_start_button);
-        if (!ready) {
-            clientlessQrState = null;
+        if (state.directStatus != 0) {
+            status.setText(state.directStatus);
             status.setVisibility(View.VISIBLE);
-            if (hotspot) {
+            start.setText(R.string.clientless_retry);
+            start.setVisibility(systemHotspot ? View.GONE : View.VISIBLE);
+        } else if (!wifiQrReady) {
+            status.setVisibility(View.VISIBLE);
+            if (fixedHotspot) {
                 status.setText(R.string.experimental_hotspot_starting);
                 start.setVisibility(View.GONE);
             } else if (state.isWifiDirectActive()) {
@@ -747,30 +776,37 @@ public class MainActivity extends Activity {
                 start.setText(R.string.clientless_start);
                 start.setVisibility(View.VISIBLE);
             }
+        } else {
+            status.setVisibility(View.GONE);
+            start.setVisibility(View.GONE);
+        }
+        if (!wifiQrReady && !pacReady) {
+            clientlessQrState = null;
             return;
         }
-        start.setVisibility(View.GONE);
-        if (clientlessQrState != null && state.ssid.equals(clientlessQrState.ssid)
+        if (clientlessQrState != null && state.systemHotspotActive == clientlessQrState.systemHotspotActive
+                && state.ssid.equals(clientlessQrState.ssid)
                 && state.passphrase.equals(clientlessQrState.passphrase)
                 && state.wifiTarget.equals(clientlessQrState.wifiTarget)
                 && state.wifiSecurity.equals(clientlessQrState.wifiSecurity)) {
             return;
         }
         clientlessQrState = state;
-        ((TextView) findViewById(R.id.clientless_ssid)).setText(state.ssid);
-        ((TextView) findViewById(R.id.wireguard_ondemand_ssid)).setText(getString(
-                R.string.wireguard_ondemand_ssid, state.ssid));
         ImageView wifiQr = findViewById(R.id.clientless_wifi_qr);
         ImageView pacQr = findViewById(R.id.clientless_pac_qr);
         wifiQr.setImageDrawable(null);
         pacQr.setImageDrawable(null);
-        status.setVisibility(View.GONE);
         try {
             Map<EncodeHintType, Object> qrHints = Collections.singletonMap(
                     EncodeHintType.CHARACTER_SET, "UTF-8");
-            wifiQr.setImageBitmap(createQrBitmap(
-                    ClientlessWifiQr.encode(state.ssid, state.passphrase, state.wifiSecurity),
-                    720, qrHints));
+            if (wifiQrReady) {
+                ((TextView) findViewById(R.id.clientless_ssid)).setText(state.ssid);
+                ((TextView) findViewById(R.id.wireguard_ondemand_ssid)).setText(getString(
+                        R.string.wireguard_ondemand_ssid, state.ssid));
+                wifiQr.setImageBitmap(createQrBitmap(
+                        ClientlessWifiQr.encode(state.ssid, state.passphrase, state.wifiSecurity),
+                        720, qrHints));
+            }
             if (pacReady) {
                 String pacUrl = state.wifiTarget + PAC_PATH;
                 Uri listener = Uri.parse(state.wifiTarget);
@@ -835,13 +871,13 @@ public class MainActivity extends Activity {
     }
 
     private void updateWireGuardAddButton(WireGuardServer.Snapshot state) {
-        findViewById(R.id.wireguard_add).setEnabled(!fixedHotspotActive
+        findViewById(R.id.wireguard_add).setEnabled(!fixedHotspotActive && !currentUiState.systemHotspotActive
                 && state.status == WireGuardServer.Status.READY
                 && state.peers.size() < WireGuardStore.MAX_PEERS);
     }
 
     private void addWireGuardPeer() {
-        if (fixedHotspotActive) {
+        if (fixedHotspotActive || currentUiState.systemHotspotActive) {
             return;
         }
         EditText name = new EditText(this);
@@ -916,8 +952,14 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    private String wireGuardQrEndpoint(ProxyUiState state) {
+        return state.systemHotspotActive ? state.systemHotspotGateway
+                : Uri.parse(state.wifiTarget).getHost();
+    }
+
     private void showWireGuardQr(WireGuardServer.PeerInfo peer) {
-        String endpoint = Uri.parse(currentUiState.wifiTarget).getHost();
+        String endpoint = wireGuardQrEndpoint(currentUiState);
+        if (endpoint == null || endpoint.isEmpty()) return;
         wireGuard.withConfig(peer.id, endpoint, config -> {
             WireGuardServer.Snapshot state = wireGuard.snapshot();
             boolean enrolled = false;
@@ -929,8 +971,7 @@ public class MainActivity extends Activity {
             }
             if (!activityStarted || currentPage != PAGE_CLIENTLESS
                     || state.status != WireGuardServer.Status.READY || !enrolled
-                    || endpoint == null
-                    || !endpoint.equals(Uri.parse(currentUiState.wifiTarget).getHost())) {
+                    || !endpoint.equals(wireGuardQrEndpoint(currentUiState))) {
                 return;
             }
             if (config == null) {
@@ -941,7 +982,7 @@ public class MainActivity extends Activity {
             ImageView image = content.findViewById(R.id.connection_qr_image);
             image.setContentDescription(getString(R.string.wireguard_qr_description));
             TextView description = content.findViewById(R.id.connection_qr_network);
-            if (fixedHotspotActive) {
+            if (fixedHotspotActive || currentUiState.systemHotspotActive) {
                 description.setText(getString(R.string.experimental_hotspot_endpoint,
                         endpoint, WireGuardServer.PORT) + "\n" + getString(R.string.wireguard_secret));
             } else {
@@ -1334,6 +1375,11 @@ public class MainActivity extends Activity {
                 .wifiTransport(intent.getStringExtra(ProxyActions.EXTRA_WIFI_TRANSPORT))
                 .wifiSecurity(intent.getStringExtra(ProxyActions.EXTRA_WIFI_SECURITY))
                 .wifiDirectLockStatus(intent.getStringExtra(ProxyActions.EXTRA_WIFI_DIRECT_LOCK_STATUS))
+                .systemHotspotActive(intent.getBooleanExtra(ProxyActions.EXTRA_SYSTEM_HOTSPOT_ACTIVE, false))
+                .systemHotspotGateway(intent.getStringExtra(ProxyActions.EXTRA_SYSTEM_HOTSPOT_GATEWAY))
+                .systemHotspotGatewayChanged(intent.getBooleanExtra(
+                        ProxyActions.EXTRA_SYSTEM_HOTSPOT_GATEWAY_CHANGED, false))
+                .directStatus(intent.getIntExtra(ProxyActions.EXTRA_DIRECT_STATUS, 0))
                 .wifiGroupOwned(intent.getBooleanExtra(ProxyActions.EXTRA_WIFI_GROUP_OWNED, false))
                 .wifiGroupClientCount(intent.getIntExtra(ProxyActions.EXTRA_WIFI_GROUP_CLIENT_COUNT, 0))
                 .wifiGroupClientAddress(
@@ -1363,7 +1409,9 @@ public class MainActivity extends Activity {
     }
 
     private void renderSnapshot(ProxyUiState state) {
-        if (!state.wifiTarget.equals(currentUiState.wifiTarget)) {
+        if (!state.wifiTarget.equals(currentUiState.wifiTarget)
+                || state.systemHotspotActive != currentUiState.systemHotspotActive
+                || !state.systemHotspotGateway.equals(currentUiState.systemHotspotGateway)) {
             dismissWireGuardQr();
         }
         if (!state.passphrase.equals(currentUiState.passphrase)) {
@@ -1414,8 +1462,8 @@ public class MainActivity extends Activity {
         findViewById(R.id.stop_all_button).setVisibility(
                 state.tone() == ProxyUiState.Tone.IDLE ? View.GONE : View.VISIBLE);
 
-        errorBanner.setVisibility(state.hasError() ? View.VISIBLE : View.GONE);
-        errorBannerText.setText(state.hasError() ? state.lastError : "");
+        errorBanner.setVisibility(state.hasError() || state.directStatus != 0 ? View.VISIBLE : View.GONE);
+        errorBannerText.setText(state.directStatus != 0 ? getString(state.directStatus) : state.lastError);
     }
 
     private void renderUsbCard(ProxyUiState state) {
@@ -1445,7 +1493,7 @@ public class MainActivity extends Activity {
                 : (listening ? R.color.success : R.color.primary)));
         wifiInactiveHint.setVisibility(active ? View.GONE : View.VISIBLE);
         wifiDetails.setVisibility(active ? View.VISIBLE : View.GONE);
-        stopWifiButton.setVisibility(active ? View.VISIBLE : View.GONE);
+        stopWifiButton.setVisibility(active && !state.systemHotspotActive ? View.VISIBLE : View.GONE);
         if (!active) {
             passwordVisible = false;
             return;
@@ -1664,7 +1712,9 @@ public class MainActivity extends Activity {
 
     private void renderDiagnostics(ProxyUiState state) {
         String ownership = "not active";
-        if (state.isLocalHotspotActive()) {
+        if (state.systemHotspotActive) {
+            ownership = "Android";
+        } else if (state.isLocalHotspotActive()) {
             ownership = "app reservation";
         } else if (state.wifiGroupOwned) {
             ownership = "PdaLink";
@@ -1677,7 +1727,7 @@ public class MainActivity extends Activity {
             network += " / " + state.iface;
         }
         String band = "not active";
-        if (state.isLocalHotspotActive()) {
+        if (state.isLocalHotspotActive() || state.systemHotspotActive) {
             band = "managed by Android";
         } else if (state.isWifiDirectActive()) {
             band = "requested " + WifiDirectBand.label(state.requestedBand)

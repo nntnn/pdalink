@@ -22,6 +22,10 @@ final class ProxyActions {
     static final String ACTION_STOP = "dev.pdalink.prototype.STOP";
     static final String ACTION_REFRESH = "dev.pdalink.prototype.REFRESH";
     static final String ACTION_STATUS = "dev.pdalink.prototype.STATUS";
+    static final String EXTRA_SYSTEM_HOTSPOT_ACTIVE = "system_hotspot_active";
+    static final String EXTRA_SYSTEM_HOTSPOT_GATEWAY = "system_hotspot_gateway";
+    static final String EXTRA_SYSTEM_HOTSPOT_GATEWAY_CHANGED = "system_hotspot_gateway_changed";
+    static final String EXTRA_DIRECT_STATUS = "direct_status";
     static final String EXTRA_FIXED_HOTSPOT_ACTIVE = "fixed_hotspot_active";
     static final String EXTRA_FIXED_HOTSPOT_ISSUE = "fixed_hotspot_issue";
     static final String EXTRA_STATUS = "status";
