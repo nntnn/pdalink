@@ -649,11 +649,11 @@ public class MainActivity extends Activity {
         boolean hotspot = state.isLocalHotspotActive() && experimentalHotspotSelected();
         boolean ready = ((state.isWifiDirectActive() && state.wifiGroupOwned) || hotspot)
                 && state.hasWifiCredentials() && !state.passphrase.isEmpty();
+        ((TextView) findViewById(R.id.wireguard_instructions)).setText(hotspot
+                ? R.string.experimental_hotspot_wg_instructions : R.string.wireguard_instructions);
         ((TextView) findViewById(R.id.wireguard_ondemand_qr_note)).setText(hotspot
                 ? R.string.experimental_hotspot_qr_note : R.string.wireguard_ondemand_qr_note);
-        findViewById(R.id.wireguard_add).setEnabled(!hotspot
-                && wireGuard.snapshot().status == WireGuardServer.Status.READY
-                && wireGuard.snapshot().peers.size() < WireGuardStore.MAX_PEERS);
+        updateWireGuardAddButton(wireGuard.snapshot());
         boolean pacReady = ready && state.hasWifiTarget();
         findViewById(R.id.clientless_wifi_card).setVisibility(ready ? View.VISIBLE : View.GONE);
         findViewById(R.id.wireguard_ondemand_network).setVisibility(ready ? View.VISIBLE : View.GONE);
@@ -740,9 +740,7 @@ public class MainActivity extends Activity {
             default:
                 status.setText(R.string.wireguard_stopped);
         }
-        findViewById(R.id.wireguard_add).setEnabled(
-                !experimentalHotspotSelected() && ready
-                        && state.peers.size() < WireGuardStore.MAX_PEERS);
+        updateWireGuardAddButton(state);
         List<String> ids = new ArrayList<>();
         for (WireGuardServer.PeerInfo peer : state.peers) {
             ids.add(peer.id);
@@ -765,6 +763,12 @@ public class MainActivity extends Activity {
             list.addView(button, LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT);
         }
+    }
+
+    private void updateWireGuardAddButton(WireGuardServer.Snapshot state) {
+        findViewById(R.id.wireguard_add).setEnabled(!experimentalHotspotSelected()
+                && state.status == WireGuardServer.Status.READY
+                && state.peers.size() < WireGuardStore.MAX_PEERS);
     }
 
     private void addWireGuardPeer() {
