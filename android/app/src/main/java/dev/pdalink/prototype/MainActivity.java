@@ -31,12 +31,14 @@ import android.text.format.DateFormat;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.widget.AdapterView;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -63,6 +65,8 @@ public class MainActivity extends Activity {
     private static final String PAC_PATH = "/proxy.pac";
     private static final int PERMISSION_REQUEST = 100;
     private static final int SAVE_WIREGUARD_CONFIG = 101;
+    private static final String STATE_PERMISSION_MODE = "permission_mode";
+    private static final String STATE_HOTSPOT_PERMISSION = "hotspot_permission";
     private static final String STATE_WIREGUARD_EXPORT = "wireguard_export";
     private static final int MAX_LOG_CHARS = 16 * 1024;
     private static final String ACTION_PRODUCT_USB_PERMISSION = "dev.pdalink.prototype.PRODUCT_USB_PERMISSION";
@@ -151,6 +155,8 @@ public class MainActivity extends Activity {
     private boolean syncingSelections;
     private boolean usbSelectionDirty;
     private boolean wifiSelectionDirty;
+    private boolean updatingHotspotSwitch;
+    private boolean requestingHotspotPermission;
     private boolean sessionsTruncated;
     private int currentPage = PAGE_OVERVIEW;
     private List<ProxySessionSnapshot> proxySessions = new ArrayList<>();
@@ -187,6 +193,8 @@ public class MainActivity extends Activity {
         wireGuard = WireGuardServer.get(this);
         if (savedInstanceState != null) {
             wireGuardExportPeer = savedInstanceState.getString(STATE_WIREGUARD_EXPORT);
+            startModeAfterPermission = savedInstanceState.getString(STATE_PERMISSION_MODE);
+            requestingHotspotPermission = savedInstanceState.getBoolean(STATE_HOTSPOT_PERMISSION);
         }
         buildUi();
         findViewById(R.id.wireguard_add).setOnClickListener(ignored -> addWireGuardPeer());
@@ -212,6 +220,8 @@ public class MainActivity extends Activity {
         super.onSaveInstanceState(outState);
         outState.putBoolean(STATE_CLIENTLESS_PAGE, currentPage == PAGE_CLIENTLESS);
         outState.putString(STATE_WIREGUARD_EXPORT, wireGuardExportPeer);
+        outState.putString(STATE_PERMISSION_MODE, startModeAfterPermission);
+        outState.putBoolean(STATE_HOTSPOT_PERMISSION, requestingHotspotPermission);
     }
 
     private void handleClientlessIntent(Intent intent) {
@@ -344,12 +354,70 @@ public class MainActivity extends Activity {
                 ProxyService.DEFAULT_SCREEN_OFF_JOIN));
         screenOffJoin.setOnCheckedChangeListener((button, enabled) ->
                 sharingPrefs.edit().putBoolean(ProxyService.PREF_SCREEN_OFF_JOIN, enabled).apply());
+        configureExperiments(sharingPrefs);
         configureSelectionControls();
         configureNavigation();
         configureActions();
 
         renderSnapshot(currentUiState);
         showPage(PAGE_OVERVIEW);
+    }
+
+    private void configureExperiments(SharedPreferences preferences) {
+        Switch hotspot = findViewById(R.id.experimental_hotspot);
+        hotspot.setEnabled(Build.VERSION.SDK_INT >= 26);
+        hotspot.setChecked(requestingHotspotPermission || experimentalHotspotSelected());
+        hotspot.setOnCheckedChangeListener((button, enabled) -> {
+            if (updatingHotspotSwitch) {
+                return;
+            }
+            if (enabled) {
+                startLocalHotspot(true);
+            } else {
+                sendServiceAction(ProxyActions.ACTION_STOP_EXPERIMENTAL_HOTSPOT);
+            }
+        });
+
+        Switch keepAwake = findViewById(R.id.direct_keep_awake);
+        Spinner interval = findViewById(R.id.direct_keep_awake_interval);
+        keepAwake.setEnabled(Build.VERSION.SDK_INT >= 33);
+        keepAwake.setChecked(preferences.getBoolean(ProxyService.PREF_DIRECT_KEEP_AWAKE, false));
+        interval.setEnabled(keepAwake.isEnabled() && keepAwake.isChecked());
+        int[] seconds = {WifiDirectKeepAwake.MIN_SECONDS, WifiDirectKeepAwake.DEFAULT_SECONDS,
+                WifiDirectKeepAwake.MAX_SECONDS};
+        int current = preferences.getInt(ProxyService.PREF_DIRECT_KEEP_AWAKE_SECONDS,
+                WifiDirectKeepAwake.DEFAULT_SECONDS);
+        interval.setSelection(Math.round((WifiDirectKeepAwake.intervalSeconds(current)
+                - WifiDirectKeepAwake.MIN_SECONDS) / 30f));
+        keepAwake.setOnCheckedChangeListener((button, enabled) -> {
+            preferences.edit().putBoolean(ProxyService.PREF_DIRECT_KEEP_AWAKE, enabled).apply();
+            interval.setEnabled(enabled);
+        });
+        interval.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                preferences.edit().putInt(ProxyService.PREF_DIRECT_KEEP_AWAKE_SECONDS,
+                        seconds[position]).apply();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+    }
+
+    private boolean experimentalHotspotSelected() {
+        return getSharedPreferences(ProxyService.PREFS_NAME, MODE_PRIVATE)
+                .getBoolean(ProxyService.PREF_EXPERIMENTAL_HOTSPOT, false);
+    }
+
+    private void syncHotspotSwitch() {
+        if (!requestingHotspotPermission) {
+            Switch hotspot = findViewById(R.id.experimental_hotspot);
+            updatingHotspotSwitch = true;
+            hotspot.setChecked(experimentalHotspotSelected());
+            updatingHotspotSwitch = false;
+        }
     }
 
     private void configureBandControls() {
@@ -440,7 +508,7 @@ public class MainActivity extends Activity {
             wifiSelectionDirty = false;
             int selectedMode = wifiModeGroup.getCheckedRadioButtonId();
             if (selectedMode == R.id.wifi_mode_local_hotspot) {
-                startLocalHotspot();
+                startLocalHotspot(false);
             } else if (selectedMode == R.id.wifi_mode_direct) {
                 startWifiDirect();
             } else {
@@ -578,8 +646,14 @@ public class MainActivity extends Activity {
     }
 
     private void renderClientlessSetup(ProxyUiState state) {
-        boolean ready = state.isWifiDirectActive() && state.wifiGroupOwned
+        boolean hotspot = state.isLocalHotspotActive() && experimentalHotspotSelected();
+        boolean ready = ((state.isWifiDirectActive() && state.wifiGroupOwned) || hotspot)
                 && state.hasWifiCredentials() && !state.passphrase.isEmpty();
+        ((TextView) findViewById(R.id.wireguard_ondemand_qr_note)).setText(hotspot
+                ? R.string.experimental_hotspot_qr_note : R.string.wireguard_ondemand_qr_note);
+        findViewById(R.id.wireguard_add).setEnabled(!hotspot
+                && wireGuard.snapshot().status == WireGuardServer.Status.READY
+                && wireGuard.snapshot().peers.size() < WireGuardStore.MAX_PEERS);
         boolean pacReady = ready && state.hasWifiTarget();
         findViewById(R.id.clientless_wifi_card).setVisibility(ready ? View.VISIBLE : View.GONE);
         findViewById(R.id.wireguard_ondemand_network).setVisibility(ready ? View.VISIBLE : View.GONE);
@@ -590,7 +664,10 @@ public class MainActivity extends Activity {
         if (!ready) {
             clientlessQrState = null;
             status.setVisibility(View.VISIBLE);
-            if (state.isWifiDirectActive()) {
+            if (hotspot) {
+                status.setText(R.string.experimental_hotspot_starting);
+                start.setVisibility(View.GONE);
+            } else if (state.isWifiDirectActive()) {
                 status.setText(state.hasError()
                         ? R.string.clientless_start_failed : R.string.clientless_starting);
                 start.setText(R.string.clientless_retry);
@@ -606,7 +683,8 @@ public class MainActivity extends Activity {
         start.setVisibility(View.GONE);
         if (clientlessQrState != null && state.ssid.equals(clientlessQrState.ssid)
                 && state.passphrase.equals(clientlessQrState.passphrase)
-                && state.wifiTarget.equals(clientlessQrState.wifiTarget)) {
+                && state.wifiTarget.equals(clientlessQrState.wifiTarget)
+                && state.wifiSecurity.equals(clientlessQrState.wifiSecurity)) {
             return;
         }
         clientlessQrState = state;
@@ -622,7 +700,8 @@ public class MainActivity extends Activity {
             Map<EncodeHintType, Object> qrHints = Collections.singletonMap(
                     EncodeHintType.CHARACTER_SET, "UTF-8");
             wifiQr.setImageBitmap(createQrBitmap(
-                    ClientlessWifiQr.encode(state.ssid, state.passphrase), 720, qrHints));
+                    ClientlessWifiQr.encode(state.ssid, state.passphrase, state.wifiSecurity),
+                    720, qrHints));
             if (pacReady) {
                 String pacUrl = state.wifiTarget + PAC_PATH;
                 Uri listener = Uri.parse(state.wifiTarget);
@@ -662,7 +741,8 @@ public class MainActivity extends Activity {
                 status.setText(R.string.wireguard_stopped);
         }
         findViewById(R.id.wireguard_add).setEnabled(
-                ready && state.peers.size() < WireGuardStore.MAX_PEERS);
+                !experimentalHotspotSelected() && ready
+                        && state.peers.size() < WireGuardStore.MAX_PEERS);
         List<String> ids = new ArrayList<>();
         for (WireGuardServer.PeerInfo peer : state.peers) {
             ids.add(peer.id);
@@ -688,6 +768,9 @@ public class MainActivity extends Activity {
     }
 
     private void addWireGuardPeer() {
+        if (experimentalHotspotSelected()) {
+            return;
+        }
         EditText name = new EditText(this);
         name.setSingleLine();
         name.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
@@ -761,7 +844,8 @@ public class MainActivity extends Activity {
     }
 
     private void showWireGuardQr(WireGuardServer.PeerInfo peer) {
-        wireGuard.withConfig(peer.id, config -> {
+        String endpoint = Uri.parse(currentUiState.wifiTarget).getHost();
+        wireGuard.withConfig(peer.id, endpoint, config -> {
             WireGuardServer.Snapshot state = wireGuard.snapshot();
             boolean enrolled = false;
             for (WireGuardServer.PeerInfo item : state.peers) {
@@ -771,7 +855,9 @@ public class MainActivity extends Activity {
                 }
             }
             if (!activityStarted || currentPage != PAGE_CLIENTLESS
-                    || state.status != WireGuardServer.Status.READY || !enrolled) {
+                    || state.status != WireGuardServer.Status.READY || !enrolled
+                    || endpoint == null
+                    || !endpoint.equals(Uri.parse(currentUiState.wifiTarget).getHost())) {
                 return;
             }
             if (config == null) {
@@ -781,8 +867,13 @@ public class MainActivity extends Activity {
             View content = getLayoutInflater().inflate(R.layout.dialog_connection_qr, null);
             ImageView image = content.findViewById(R.id.connection_qr_image);
             image.setContentDescription(getString(R.string.wireguard_qr_description));
-            ((TextView) content.findViewById(R.id.connection_qr_network))
-                    .setText(R.string.wireguard_secret);
+            TextView description = content.findViewById(R.id.connection_qr_network);
+            if (experimentalHotspotSelected()) {
+                description.setText(getString(R.string.experimental_hotspot_endpoint,
+                        endpoint, WireGuardServer.PORT) + "\n" + getString(R.string.wireguard_secret));
+            } else {
+                description.setText(R.string.wireguard_secret);
+            }
             try {
                 image.setImageBitmap(createQrBitmap(config, 720, Collections.emptyMap()));
             } catch (WriterException error) {
@@ -1037,17 +1128,19 @@ public class MainActivity extends Activity {
         sendWifiDirectAction();
     }
 
-    private void startLocalHotspot() {
+    private void startLocalHotspot(boolean experimental) {
         if (Build.VERSION.SDK_INT < 26) {
             appendStatus("Local Hotspot requires Android 8.0 or later.");
             return;
         }
         if (requestRuntimePermissions(ProxyActions.MODE_LOCAL_HOTSPOT)) {
             startModeAfterPermission = ProxyActions.MODE_LOCAL_HOTSPOT;
+            requestingHotspotPermission = experimental;
             appendStatus("Waiting for Local Hotspot permissions.");
             return;
         }
-        sendServiceAction(ProxyActions.ACTION_START_LOCAL_HOTSPOT);
+        sendServiceAction(experimental ? ProxyActions.ACTION_START_EXPERIMENTAL_HOTSPOT
+                : ProxyActions.ACTION_START_LOCAL_HOTSPOT);
     }
 
     private void sendWifiDirectAction() {
@@ -1191,6 +1284,9 @@ public class MainActivity extends Activity {
     }
 
     private void renderSnapshot(ProxyUiState state) {
+        if (!state.wifiTarget.equals(currentUiState.wifiTarget)) {
+            dismissWireGuardQr();
+        }
         if (!state.passphrase.equals(currentUiState.passphrase)) {
             passwordVisible = false;
         }
@@ -1207,6 +1303,7 @@ public class MainActivity extends Activity {
         }
         renderDiagnostics(state);
         syncConnectionSelections(state);
+        syncHotspotSwitch();
     }
 
     private void renderGlobalStatus(ProxyUiState state) {
@@ -1606,7 +1703,10 @@ public class MainActivity extends Activity {
                 break;
             }
         }
+        boolean experimental = requestingHotspotPermission;
+        requestingHotspotPermission = false;
         if (denied) {
+            syncHotspotSwitch();
             appendStatus("Permission denied. Required permissions are needed to start the selected mode.");
             startModeAfterPermission = null;
             return;
@@ -1620,7 +1720,8 @@ public class MainActivity extends Activity {
         if (ProxyActions.MODE_WIFI_DIRECT.equals(mode)) {
             sendWifiDirectAction();
         } else if (ProxyActions.MODE_LOCAL_HOTSPOT.equals(mode)) {
-            sendServiceAction(ProxyActions.ACTION_START_LOCAL_HOTSPOT);
+            sendServiceAction(experimental ? ProxyActions.ACTION_START_EXPERIMENTAL_HOTSPOT
+                    : ProxyActions.ACTION_START_LOCAL_HOTSPOT);
         } else {
             sendServiceAction(ProxyActions.ACTION_START_USB);
         }

@@ -5,7 +5,12 @@ final class ClientlessWifiQr {
     }
 
     static String encode(String ssid, String passphrase) {
-        return "WIFI:T:WPA;S:" + escape(ssid) + ";P:" + escape(passphrase) + ";;";
+        return encode(ssid, passphrase, "WPA2-PSK");
+    }
+
+    static String encode(String ssid, String passphrase, String security) {
+        String mode = "WPA3-SAE".equals(security) ? "SAE" : "WPA";
+        return "WIFI:T:" + mode + ";S:" + escape(ssid) + ";P:" + escape(passphrase) + ";;";
     }
 
     private static String escape(String value) {

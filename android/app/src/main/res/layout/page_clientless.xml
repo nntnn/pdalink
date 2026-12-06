@@ -234,6 +234,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="@dimen/space_8"
+                    android:id="@+id/wireguard_ondemand_qr_note"
                     android:text="@string/wireguard_ondemand_qr_note"
                     android:textColor="@color/text_secondary"
                     android:textSize="14sp" />

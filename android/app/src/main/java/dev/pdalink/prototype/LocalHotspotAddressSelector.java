@@ -45,6 +45,13 @@ final class LocalHotspotAddressSelector {
     static InterfaceAddress select(
             List<InterfaceAddress> before,
             List<InterfaceAddress> current) {
+        return select(before, current, false);
+    }
+
+    static InterfaceAddress select(
+            List<InterfaceAddress> before,
+            List<InterfaceAddress> current,
+            boolean requireSoftAp) {
         Set<String> previousAddresses = new HashSet<>();
         for (InterfaceAddress address : before) {
             previousAddresses.add(address.address);
@@ -54,7 +61,8 @@ final class LocalHotspotAddressSelector {
         for (InterfaceAddress address : current) {
             if (!previousAddresses.contains(address.address)
                     && isPrivateIpv4(address.address)
-                    && !isExcludedInterface(address.interfaceName)) {
+                    && !isExcludedInterface(address.interfaceName)
+                    && (!requireSoftAp || interfaceRank(address) < 2)) {
                 candidates.add(address);
             }
         }
@@ -80,7 +88,7 @@ final class LocalHotspotAddressSelector {
         if (name.startsWith("swlan") || name.startsWith("ap_br_swlan")) {
             return 0;
         }
-        if (name.startsWith("softap") || name.startsWith("ap_br_softap")) {
+        if (name.startsWith("softap") || name.startsWith("ap_br_") || name.matches("ap[0-9]+")) {
             return 1;
         }
         if (name.startsWith("wlan") || name.startsWith("ap_br_wlan")) {

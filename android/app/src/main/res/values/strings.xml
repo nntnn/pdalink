@@ -186,4 +186,17 @@
     <string name="wifi_lock_off">설정 꺼짐</string>
     <string name="wifi_lock_held">보유</string>
     <string name="wifi_lock_not_held">미보유</string>
+    <string name="experimental_hotspot">실험: 일반 핫스팟 방식(화면 꺼짐 중 연결용)</string>
+    <string name="experimental_hotspot_help">켜면 Wi-Fi Direct 대신 기기 간 핫스팟을 시작합니다. Android가 세션마다 새 이름과 비밀번호를 발급하므로 다시 연결해야 합니다.</string>
+    <string name="experimental_hotspot_starting">일반 핫스팟과 프록시를 준비하고 있습니다.</string>
+    <string name="experimental_hotspot_qr_note">이 핫스팟의 이름과 비밀번호는 세션마다 바뀝니다. 새로 시작하면 Wi-Fi QR을 다시 스캔하고 주문형 활성화의 SSID를 바꾸세요. 주소가 바뀌면 기존 기기의 WireGuard QR도 다시 스캔하세요.</string>
+    <string name="experimental_hotspot_endpoint">서버 주소 %1$s:%2$d</string>
+    <string name="hotspot_ended">Android가 일반 핫스팟을 종료했습니다. 새 세션을 시작하려면 연결 설정에서 실험을 다시 켜세요.</string>
+    <string name="direct_keep_awake">실험: 화면 꺼짐 중 Direct 깨우기</string>
+    <string name="direct_keep_awake_interval">Direct 깨우기 간격</string>
+    <string-array name="direct_keep_awake_intervals">
+        <item>60초</item>
+        <item>90초</item>
+        <item>120초</item>
+    </string-array>
 </resources>

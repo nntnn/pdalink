@@ -777,6 +777,22 @@
                             android:textColor="@color/text_primary" />
                     </RadioGroup>
 
+                    <Switch
+                        android:id="@+id/experimental_hotspot"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:minHeight="@dimen/touch_target"
+                        android:saveEnabled="false"
+                        android:text="@string/experimental_hotspot"
+                        android:textColor="@color/text_primary" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/experimental_hotspot_help"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+
                     <Button
                         android:id="@+id/rotate_wifi_credentials_button"
                         android:layout_width="match_parent"
@@ -843,6 +859,29 @@
                             android:minHeight="@dimen/touch_target"
                             android:text="@string/wifi_screen_off_join"
                             android:textColor="@color/text_primary" />
+                        <Switch
+                            android:id="@+id/direct_keep_awake"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:minHeight="@dimen/touch_target"
+                            android:saveEnabled="false"
+                            android:text="@string/direct_keep_awake"
+                            android:textColor="@color/text_primary" />
+
+                        <TextView
+                            android:id="@+id/direct_keep_awake_interval_label"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:labelFor="@+id/direct_keep_awake_interval"
+                            android:text="@string/direct_keep_awake_interval"
+                            android:textColor="@color/text_secondary" />
+
+                        <Spinner
+                            android:id="@id/direct_keep_awake_interval"
+                            android:layout_width="match_parent"
+                            android:layout_height="@dimen/touch_target"
+                            android:entries="@array/direct_keep_awake_intervals"
+                            android:saveEnabled="false" />
                     </LinearLayout>
 
                     <Button

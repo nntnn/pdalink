@@ -18,6 +18,14 @@ public class ClientlessWifiQrTest {
     }
 
     @Test
+    public void usesSaeForWpa3OnlyAndWpaForTransitionMode() {
+        assertEquals("WIFI:T:SAE;S:Hotspot;P:test-password;;",
+                ClientlessWifiQr.encode("Hotspot", "test-password", "WPA3-SAE"));
+        assertEquals("WIFI:T:WPA;S:Hotspot;P:test-password;;",
+                ClientlessWifiQr.encode("Hotspot", "test-password", "WPA2/WPA3 transition"));
+    }
+
+    @Test
     public void parserRecoversSpecialCharactersInCredentials() {
         String ssid = "DIRECT-망:;\\,\"";
         String passphrase = "test:;\\,\"password";

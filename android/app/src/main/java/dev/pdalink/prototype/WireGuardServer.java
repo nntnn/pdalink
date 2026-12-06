@@ -395,9 +395,14 @@ final class WireGuardServer {
         });
     }
 
-    void withConfig(String id, Result<String> result) {
+    private void withConfig(String id, Result<String> result) {
+        withConfig(id, null, result);
+    }
+
+    void withConfig(String id, String expectedEndpoint, Result<String> result) {
         worker.execute(() -> {
-            String value = config(id);
+            String value = expectedEndpoint == null || expectedEndpoint.equals(endpoint)
+                    ? config(id) : null;
             main.post(() -> result.complete(value));
         });
     }

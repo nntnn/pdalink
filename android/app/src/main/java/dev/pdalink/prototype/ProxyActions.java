@@ -11,6 +11,13 @@ final class ProxyActions {
     static final String ACTION_INVITE_WIFI_DIRECT_PEER =
             "dev.pdalink.prototype.INVITE_WIFI_DIRECT_PEER";
     static final String ACTION_STOP_WIFI_DIRECT = "dev.pdalink.prototype.STOP_WIFI_DIRECT";
+    static final String ACTION_START_EXPERIMENTAL_HOTSPOT =
+            "dev.pdalink.prototype.START_EXPERIMENTAL_HOTSPOT";
+    static final String ACTION_STOP_EXPERIMENTAL_HOTSPOT =
+            "dev.pdalink.prototype.STOP_EXPERIMENTAL_HOTSPOT";
+    static final String ACTION_CONFIGURE_DIRECT_KEEP_AWAKE =
+            "dev.pdalink.prototype.CONFIGURE_DIRECT_KEEP_AWAKE";
+    static final String EXTRA_ENABLED = "enabled";
     static final String ACTION_START_LOCAL_HOTSPOT = "dev.pdalink.prototype.START_LOCAL_HOTSPOT";
     static final String ACTION_STOP_LOCAL_HOTSPOT = "dev.pdalink.prototype.STOP_LOCAL_HOTSPOT";
     static final String ACTION_QUERY_LOCAL_HOTSPOT =
