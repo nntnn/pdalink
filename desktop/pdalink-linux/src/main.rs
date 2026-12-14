@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 const READY_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(45);
 
+#[cfg(target_os = "linux")]
 mod aoa;
 #[cfg(target_os = "linux")]
 mod app;
@@ -8,6 +9,8 @@ mod app;
 mod auto;
 #[cfg(target_os = "linux")]
 mod daemon;
+#[cfg(target_os = "linux")]
+mod host_update;
 #[cfg(target_os = "linux")]
 mod network_manager;
 #[cfg(target_os = "linux")]

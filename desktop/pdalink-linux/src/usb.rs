@@ -8,15 +8,17 @@ use std::{
 };
 
 use pdalink_core::{
-    DEFAULT_PROBE_TARGET, LinkTransport, Paths, ProxyEndpoint, RuntimeState, verified_probe,
+    DEFAULT_PROBE_TARGET, HostUpdateStatus, LinkTransport, Paths, ProxyEndpoint, RuntimeState,
+    UserConfig, verified_probe,
 };
 use rustix::fs::OFlags;
-use tokio::{process::Command, time};
+use tokio::{process::Command, sync::watch, time};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     READY_PROBE_INTERVAL, aoa,
     app::{Result, problem},
+    host_update::{self, Store},
     state::{self, PROXY_READY},
 };
 
@@ -162,11 +164,13 @@ fn link_state(link: &Link) -> RuntimeState {
     }
 }
 
-async fn monitor(
+async fn monitor_link(
     link: &Link,
     preference: Preference,
     state_file: &Path,
     cancel: &CancellationToken,
+    ready: watch::Sender<bool>,
+    mut update: watch::Receiver<HostUpdateStatus>,
 ) -> Result<()> {
     let mut status = link_state(link);
     let mut next_probe = time::Instant::now();
@@ -192,7 +196,8 @@ async fn monitor(
             }
             next_adb = now + RETRY;
         }
-        if now >= next_probe {
+        let probed = now >= next_probe;
+        if probed {
             status.connection =
                 match verified_probe(link.endpoint(), DEFAULT_PROBE_TARGET, PROBE_TIMEOUT, cancel)
                     .await
@@ -214,7 +219,6 @@ async fn monitor(
                 "usb-https-probe"
             }
             .into();
-            state::publish_at(state_file, &mut status)?;
             next_probe = time::Instant::now()
                 + if status.connection.ready() {
                     READY_PROBE_INTERVAL
@@ -222,11 +226,142 @@ async fn monitor(
                     RETRY
                 };
         }
-        if sleep(CHECK, cancel).await {
-            break;
+        let observed = matches!(link, Link::Aoa(_)).then(|| update.borrow_and_update().clone());
+        if probed || status.update != observed {
+            status.update = observed;
+            state::publish_at(state_file, &mut status)?;
+        }
+        ready.send_if_modified(|previous| {
+            let verified = status.connection.ready() && status.mode == PROXY_READY;
+            std::mem::replace(previous, verified) != verified
+        });
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            () = time::sleep(CHECK) => {},
+            Ok(()) = update.changed() => {},
         }
     }
     Ok(())
+}
+
+fn update_enabled(paths: &Paths) -> Result<bool> {
+    Ok(UserConfig::load(&paths.config_file())?.auto_update)
+}
+
+fn update_status(
+    tx: &watch::Sender<HostUpdateStatus>,
+    mut status: HostUpdateStatus,
+    error: Option<String>,
+) {
+    if let Some(error) = error {
+        status.state = "error".into();
+        status.last_error = Some(error);
+    }
+    if *tx.borrow() != status {
+        tx.send_replace(status);
+    }
+}
+
+async fn monitor_update(
+    session: &aoa::Session,
+    paths: &Paths,
+    store: Option<&Store>,
+    cancel: &CancellationToken,
+    mut ready: watch::Receiver<bool>,
+    tx: &watch::Sender<HostUpdateStatus>,
+) -> bool {
+    let bundle = session.host_bundle();
+    let offer = bundle.as_ref().map(|bundle| bundle.offer());
+    let observed = host_update::observe(offer);
+    if observed.state == "available" {
+        eprintln!(
+            "PdaLink host bundle update available: {}",
+            observed.offered.as_deref().unwrap_or_default()
+        );
+    }
+    let Some(store) = store else {
+        update_status(tx, observed, None);
+        return std::future::pending().await;
+    };
+    loop {
+        let verified = *ready.borrow_and_update();
+        let result = (|| -> Result<HostUpdateStatus> {
+            if verified && store.confirm()? {
+                eprintln!("PdaLink host bundle confirmed after verified CONNECT");
+            }
+            Ok(store.status(offer, update_enabled(paths)?)?)
+        })();
+        match result {
+            Ok(mut status) => {
+                let eligible = verified && status.state == "eligible";
+                if let (true, Some(bundle)) = (eligible, session.host_bundle()) {
+                    status.state = "downloading".into();
+                    update_status(tx, status, None);
+                    match store
+                        .download_and_stage(bundle, || {
+                            !cancel.is_cancelled()
+                                && !session.is_closed()
+                                && *ready.borrow()
+                                && update_enabled(paths).unwrap_or(false)
+                        })
+                        .await
+                    {
+                        Ok(true) => {
+                            if let Ok(status) = store.status(offer, true) {
+                                update_status(tx, status, None);
+                            }
+                            return true;
+                        }
+                        Ok(false) => {}
+                        Err(error) => eprintln!("PdaLink host bundle rejected: {error}"),
+                    }
+                    if let Ok(status) = store.status(offer, update_enabled(paths).unwrap_or(false))
+                    {
+                        update_status(tx, status, None);
+                    }
+                } else {
+                    update_status(tx, status, None);
+                }
+            }
+            Err(error) => update_status(tx, observed.clone(), Some(error.to_string())),
+        }
+        tokio::select! {
+            () = time::sleep(RETRY) => {},
+            Ok(()) = ready.changed() => {},
+        }
+    }
+}
+
+async fn monitor(
+    link: &Link,
+    preference: Preference,
+    paths: &Paths,
+    state_file: &Path,
+    store: Option<&Store>,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let (ready_tx, ready) = watch::channel(false);
+    let (tx, update) = watch::channel(host_update::observe(None));
+    let link_monitor = monitor_link(link, preference, state_file, cancel, ready_tx, update);
+    let Link::Aoa(session) = link else {
+        return link_monitor.await.map(|()| false);
+    };
+    tokio::select! {
+        biased;
+        applied = monitor_update(session, paths, store, cancel, ready, &tx) => Ok(applied),
+        result = link_monitor => {
+            let current = tx.borrow();
+            if current.state == "downloading" && session.is_closed() && !cancel.is_cancelled()
+                && let (Some(store), Some(version)) = (store, current.offered.as_deref())
+                && let Err(error) = store.record_failure(version, &io::Error::new(
+                    io::ErrorKind::UnexpectedEof, "AOA session closed during host bundle download",
+                ))
+            {
+                eprintln!("PdaLink host update could not record interrupted download: {error}");
+            }
+            result.map(|()| false)
+        },
+    }
 }
 
 fn owner(state_file: &Path) -> Result<File> {
@@ -259,12 +394,22 @@ fn owner(state_file: &Path) -> Result<File> {
     Ok(file)
 }
 
-pub async fn run(paths: &Paths, preference: Preference, cancel: &CancellationToken) -> Result<()> {
+pub async fn run(
+    paths: &Paths,
+    preference: Preference,
+    store: Option<&Store>,
+    cancel: &CancellationToken,
+) -> Result<bool> {
     let state_file = paths.state_file();
     let _owner = owner(&state_file)?;
     let state_file = state::usb_state_path(&state_file);
     let mut waiting = RuntimeState {
         mode: "waiting-usb".into(),
+        update: store.and_then(|store| {
+            store
+                .status(None, update_enabled(paths).unwrap_or(false))
+                .ok()
+        }),
         ..RuntimeState::default()
     };
     waiting.save(&state_file)?;
@@ -278,11 +423,20 @@ pub async fn run(paths: &Paths, preference: Preference, cancel: &CancellationTok
                     transport,
                     last_error_code: code.into(),
                     last_error: detail,
+                    update: waiting.update.clone(),
                     ..RuntimeState::default()
                 },
             )?,
             Start::Connected(link) => {
-                let result = monitor(&link, preference, &state_file, cancel).await;
+                let result = monitor(&link, preference, paths, &state_file, store, cancel).await;
+                if matches!(result, Ok(true)) {
+                    return Ok(true);
+                }
+                waiting.update = store.and_then(|store| {
+                    store
+                        .status(None, update_enabled(paths).unwrap_or(false))
+                        .ok()
+                });
                 let unpublished = state::publish_at(&state_file, &mut waiting);
                 link.close().await;
                 result?;
@@ -293,15 +447,16 @@ pub async fn run(paths: &Paths, preference: Preference, cancel: &CancellationTok
             break;
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 pub async fn watch(
     paths: &Paths,
     preference: Preference,
+    store: Option<&Store>,
     cancel: &CancellationToken,
     requested: impl Fn() -> Result<bool>,
-) -> Result<()> {
+) -> Result<bool> {
     while !cancel.is_cancelled() {
         if !requested()? {
             sleep(CHECK, cancel).await;
@@ -316,12 +471,15 @@ pub async fn watch(
                 }
             }
         };
-        let run = run(paths, preference, &child);
+        let run = run(paths, preference, store, &child);
         tokio::pin!(run);
         let result = tokio::select! {
             result = &mut run => result,
             () = disable => run.await,
         };
+        if matches!(result, Ok(true)) {
+            return Ok(true);
+        }
         if let Err(error) = result
             && !error
                 .downcast_ref::<io::Error>()
@@ -331,7 +489,7 @@ pub async fn watch(
         }
         sleep(RETRY, cancel).await;
     }
-    Ok(())
+    Ok(false)
 }
 
 async fn sleep(delay: Duration, cancel: &CancellationToken) -> bool {

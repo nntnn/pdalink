@@ -9,12 +9,17 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 final class ProductUsbFrames {
     static final int TRANSFER_SIZE = 16 * 1024;
     static final int DATA_SIZE = 8 * 1024;
     private static final int LENGTH_BYTES = Integer.BYTES;
     private static final int DATA_HEADER_SIZE = 1 + Integer.BYTES;
+    private static final int BUNDLE_HEADER_SIZE = 1 + 3 * Integer.BYTES;
+    static final int BUNDLE_GET = 0x20;
+    static final int BUNDLE_DATA = 0x21;
+    static final int BUNDLE_END = 0x22;
 
     private ProductUsbFrames() {
     }
@@ -42,6 +47,21 @@ final class ProductUsbFrames {
                 throw new IOException("Invalid Product USB stream ID");
             }
             return new Frame(id, "data", null, body);
+        }
+        // Stream zero starts with a zero byte, so JSON leading whitespace stays valid.
+        if (body.length > 1 && body[1] == 0 && body[0] >= BUNDLE_GET && body[0] <= BUNDLE_END) {
+            if (body.length <= BUNDLE_HEADER_SIZE || body.length > BUNDLE_HEADER_SIZE + DATA_SIZE) {
+                throw new IOException("Invalid Product USB bundle frame length");
+            }
+            ByteBuffer header = ByteBuffer.wrap(body, 1, BUNDLE_HEADER_SIZE - 1);
+            int id = header.getInt();
+            int helloId = header.getInt();
+            int requestId = header.getInt();
+            if (id != 0 || helloId <= 0 || requestId <= 0) {
+                throw new IOException("Invalid Product USB bundle frame ID");
+            }
+            return new Frame(new BundleFrame(body[0], helloId, requestId,
+                    Arrays.copyOfRange(body, BUNDLE_HEADER_SIZE, body.length)));
         }
         try {
             JSONObject json = new JSONObject(new String(body, StandardCharsets.UTF_8));
@@ -96,17 +116,57 @@ final class ProductUsbFrames {
                 .array();
     }
 
+    static byte[] bundle(int kind, int helloId, int requestId, byte[] payload) {
+        int length = BUNDLE_HEADER_SIZE + payload.length;
+        return ByteBuffer.allocate(LENGTH_BYTES + length)
+                .putInt(length)
+                .put((byte) kind)
+                .putInt(0)
+                .putInt(helloId)
+                .putInt(requestId)
+                .put(payload)
+                .array();
+    }
+
+    static final class BundleFrame {
+        final int kind;
+        final int helloId;
+        final int requestId;
+        final byte[] payload;
+
+        BundleFrame(int kind, int helloId, int requestId, byte[] payload) {
+            this.kind = kind;
+            this.helloId = helloId;
+            this.requestId = requestId;
+            this.payload = payload;
+        }
+
+        byte[] reply(int kind, byte[] payload) {
+            return bundle(kind, helloId, requestId, payload);
+        }
+    }
+
     static final class Frame {
         final int id;
         final String type;
         final JSONObject fields;
         final byte[] binaryBody;
+        final BundleFrame bundle;
 
         Frame(int id, String type, JSONObject fields, byte[] binaryBody) {
             this.id = id;
             this.type = type;
             this.fields = fields;
             this.binaryBody = binaryBody;
+            this.bundle = null;
+        }
+
+        Frame(BundleFrame bundle) {
+            this.id = 0;
+            this.type = null;
+            this.fields = null;
+            this.binaryBody = null;
+            this.bundle = bundle;
         }
 
         int dataLength() {

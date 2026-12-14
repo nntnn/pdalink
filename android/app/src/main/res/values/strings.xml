@@ -26,6 +26,7 @@
     <string name="usb_development">ADB USB (debugging required)</string>
     <string name="usb_product">Product USB (AOA)</string>
     <string name="usb_target_label">Proxy target</string>
+    <string name="host_bundle_version">Host bundle version %1$s</string>
 
     <string name="wifi_title">Wi-Fi</string>
     <string name="wifi_local_hotspot">Local Hotspot</string>

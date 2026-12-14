@@ -110,7 +110,8 @@ final class ProductUsbBridge implements Closeable {
                 bytes -> Base64.encodeToString(bytes, Base64.NO_WRAP),
                 DIRECT_USB_NIO ? networkSelector::usbEgress : null,
                 System::nanoTime,
-                accounting);
+                accounting,
+                ProductHostBundleAssets.load(context.getAssets()));
         Thread reader = new Thread(this::read, "PdaLinkProductUsbBridge");
         reader.setDaemon(true);
         reader.start();

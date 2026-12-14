@@ -352,6 +352,10 @@ public class MainActivity extends Activity {
         usbTargetView = findViewById(R.id.usb_target);
         copyUsbTargetButton = findViewById(R.id.copy_usb_target_button);
         productUsbStatusView = findViewById(R.id.product_usb_status);
+        ProductHostBundle hostBundle = ProductHostBundleAssets.load(getAssets());
+        ((TextView) findViewById(R.id.host_bundle_version)).setText(getString(
+                R.string.host_bundle_version,
+                hostBundle == null ? getString(R.string.value_unavailable) : hostBundle.version));
         wifiStatusView = findViewById(R.id.wifi_status);
         wifiInactiveHint = findViewById(R.id.wifi_inactive_hint);
         wifiDetails = findViewById(R.id.wifi_details);

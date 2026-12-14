@@ -13,7 +13,9 @@ use zbus::{fdo, object_server::SignalEmitter};
 
 use crate::{
     app::{Error, Result, problem},
-    auto, state, usb,
+    auto,
+    host_update::Store,
+    state, usb,
     wifi::{DEFAULT_TIMEOUT, JoinOptions, Wifi, load_profile},
 };
 
@@ -142,11 +144,15 @@ fn action_failed(error: Error) -> fdo::Error {
 pub async fn run(
     paths: Paths,
     usb_transport: usb::Preference,
+    update: Option<&Store>,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let actions = Arc::new(Mutex::new(()));
     let wake = Arc::new(Notify::new());
-    let usb_requested = Arc::new(AtomicBool::new(false));
+    let checking_candidate = update
+        .and_then(|store| store.status(None, true).ok())
+        .is_some_and(|status| status.state == "pending");
+    let usb_requested = Arc::new(AtomicBool::new(checking_candidate));
     let bus = zbus::connection::Builder::session()?
         .serve_at(
             OBJECT_PATH,
@@ -182,21 +188,27 @@ pub async fn run(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let control = cancel.child_token();
     let worker = auto::supervise(&paths, &control, &wake);
-    let usb = usb::watch(&paths, usb_transport, &control, || {
+    let usb = usb::watch(&paths, usb_transport, update, &control, || {
         Ok(usb_requested.load(Ordering::Relaxed) || auto::enabled(&paths)?)
     });
     let workers = async {
         tokio::pin!(worker, usb);
         tokio::select! {
-            result = &mut worker => {
-                control.cancel();
-                usb.await?;
-                result
-            }
+            biased;
             result = &mut usb => {
                 control.cancel();
-                worker.await?;
-                result
+                if result? {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), worker).await;
+                    return Ok(true);
+                }
+                worker.await.map(|()| false)
+            }
+            result = &mut worker => {
+                control.cancel();
+                if usb.await? {
+                    return Ok(true);
+                }
+                result.map(|()| false)
             }
         }
     };
@@ -204,8 +216,13 @@ pub async fn run(
     let result = loop {
         tokio::select! {
             result = &mut workers => {
+                if matches!(result, Ok(true)) {
+                    eprintln!("PdaLink host bundle staged. Restarting user pilot");
+                    // Exit with the bus name still owned so systemd sees the failure status.
+                    std::process::exit(1);
+                }
                 let _finished = actions.lock().await;
-                return result;
+                return result.map(|_| ());
             }
             _ = interval.tick() => {
                 let current = match status(&paths) {

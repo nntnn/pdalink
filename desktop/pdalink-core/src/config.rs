@@ -98,6 +98,7 @@ fn expand(value: OsString, home: &Path) -> PathBuf {
 #[serde(default)]
 pub struct UserConfig {
     pub auto_connect: String,
+    pub auto_update: bool,
     pub local_hotspot_credentials: String,
     pub local_hotspot_join: String,
     pub local_hotspot_target: String,
@@ -110,6 +111,7 @@ impl Default for UserConfig {
     fn default() -> Self {
         Self {
             auto_connect: "off".into(),
+            auto_update: true,
             local_hotspot_credentials: "off".into(),
             local_hotspot_join: "off".into(),
             local_hotspot_target: "off".into(),
@@ -279,6 +281,16 @@ pub struct RuntimeState {
     pub health: BTreeMap<String, String>,
     pub updated_at: String,
     pub connection: ConnectionState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<HostUpdateStatus>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct HostUpdateStatus {
+    pub current: String,
+    pub offered: Option<String>,
+    pub state: String,
+    pub last_error: Option<String>,
 }
 
 impl Default for RuntimeState {
@@ -303,6 +315,7 @@ impl Default for RuntimeState {
             health: BTreeMap::new(),
             updated_at: String::new(),
             connection: ConnectionState::default(),
+            update: None,
         }
     }
 }

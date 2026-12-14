@@ -226,7 +226,9 @@ public class ProductUsbMuxTest {
                 Socket wire = new Socket(loopback, Integer.parseInt(args[0]));
                 ProductUsbMux mux = new ProductUsbMux(wire.getInputStream(), wire.getOutputStream(),
                         wire, proxy.getLocalPort(), fixtureTrust(),
-                        data -> Base64.getEncoder().encodeToString(data))) {
+                        data -> Base64.getEncoder().encodeToString(data), null,
+                        System::nanoTime, ProductUsbNio.Accounting.NONE,
+                        ProductUsbHostBundleTest.fixtureBundle())) {
             wire.setTcpNoDelay(true);
             threads.execute(() -> serveProxy(proxy, threads, (target, socket) -> {
                 if ("reset.test:443".equals(target)) {
@@ -281,7 +283,9 @@ public class ProductUsbMuxTest {
         try (Socket wire = new Socket(loopback, wirePort);
                 ProductUsbMux mux = new ProductUsbMux(wire.getInputStream(), wire.getOutputStream(),
                         wire, 8000, fixtureTrust(),
-                        data -> Base64.getEncoder().encodeToString(data), egress)) {
+                        data -> Base64.getEncoder().encodeToString(data), () -> egress,
+                        System::nanoTime, ProductUsbNio.Accounting.NONE,
+                        ProductUsbHostBundleTest.fixtureBundle())) {
             wire.setTcpNoDelay(true);
             try {
                 mux.serve();

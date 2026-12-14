@@ -11,7 +11,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Session,
+    HOST_BUNDLE_CHUNK_SIZE, HostBundleItem, Session,
     wire::{self, Frame, MuxLimits},
 };
 
@@ -71,6 +71,66 @@ async fn rust_and_android_share_250_nio_streams() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the desktop JDK and Android mux test classpath"]
+async fn rust_pulls_host_bundle_from_android_assets() {
+    let stop = CancellationToken::new();
+    let _guard = stop.clone().drop_guard();
+    let (wire, mut android) = start_android_peer(true, "ProductUsbHostBundleTest", []).await;
+    let session = Session::start_on_wire(wire, stop.clone(), "test-host", "test-host")
+        .await
+        .unwrap();
+    let bundle = session.host_bundle().unwrap();
+    let offer = bundle.offer();
+    assert_eq!(offer.version, "9.8.7");
+    let digest = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    assert_eq!(offer.sha256, digest);
+    assert_eq!(offer.size, 17_011);
+
+    let (manifest, signature, binary) = (
+        format!("{{\"bundle_version\":\"9.8.7\",\"sha256\":\"{digest}\",\"size\":17011}}\n")
+            .into_bytes(),
+        (0..64).collect::<Vec<u8>>(),
+        (0..offer.size)
+            .map(|index| (index * 37 + 7) as u8)
+            .collect::<Vec<_>>(),
+    );
+    for (item, expected) in [
+        (HostBundleItem::Manifest, manifest),
+        (HostBundleItem::Signature, signature),
+        (HostBundleItem::Binary, binary),
+    ] {
+        for (index, chunk) in expected.chunks(HOST_BUNDLE_CHUNK_SIZE).enumerate() {
+            let offset = (index * HOST_BUNDLE_CHUNK_SIZE) as u64;
+            assert_eq!(
+                bundle
+                    .read(item, offset, HOST_BUNDLE_CHUNK_SIZE)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                chunk
+            );
+        }
+        assert!(
+            bundle
+                .read(item, expected.len() as u64, 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    stop.cancel();
+    drop(session);
+    assert!(
+        timeout(LIMIT, android.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
 async fn run_case(
     label: &str,
     nio_phone: bool,
@@ -90,6 +150,7 @@ async fn run_case(
     }
     .unwrap();
     assert_eq!(session.limits(), expected_limits);
+    assert_eq!(session.host_bundle().is_some(), nio_phone);
     let address = SocketAddr::V4(session.endpoint().address());
 
     timeout(LIMIT, async {
@@ -127,6 +188,20 @@ async fn run_case(
 }
 
 async fn start_android(nio: bool, stop: &CancellationToken) -> (TcpStream, Child) {
+    if nio {
+        let echo = start_upstream(false, stop.clone()).await;
+        let reset = start_upstream(true, stop.clone()).await;
+        start_android_peer(nio, "ProductUsbMuxTest", [echo.port(), reset.port()]).await
+    } else {
+        start_android_peer(nio, "ProductUsbMuxTest", []).await
+    }
+}
+
+async fn start_android_peer(
+    nio: bool,
+    class: &str,
+    upstream_ports: impl IntoIterator<Item = u16>,
+) -> (TcpStream, Child) {
     let java = env::var_os("PDALINK_AOA_TEST_JAVA").expect("set PDALINK_AOA_TEST_JAVA");
     let classpath_var = if nio {
         "PDALINK_AOA_TEST_CLASSPATH"
@@ -139,13 +214,9 @@ async fn start_android(nio: bool, stop: &CancellationToken) -> (TcpStream, Child
     command
         .arg("-cp")
         .arg(classpath)
-        .arg("dev.pdalink.prototype.ProductUsbMuxTest")
-        .arg(link.local_addr().unwrap().port().to_string());
-    if nio {
-        let echo = start_upstream(false, stop.clone()).await;
-        let reset = start_upstream(true, stop.clone()).await;
-        command.args([echo.port().to_string(), reset.port().to_string()]);
-    }
+        .arg(format!("dev.pdalink.prototype.{class}"))
+        .arg(link.local_addr().unwrap().port().to_string())
+        .args(upstream_ports.into_iter().map(|port| port.to_string()));
     let android = command
         .stdin(Stdio::null())
         .kill_on_drop(true)
@@ -156,8 +227,8 @@ async fn start_android(nio: bool, stop: &CancellationToken) -> (TcpStream, Child
     (wire, android)
 }
 
-// Present exactly the old hello fields to each peer. After the exchange the
-// relay copies unmodified bytes and both production muxes handle flow control.
+// Negotiate the old CONNECT profile and leave optional offer fields intact.
+// After this exchange the relay copies both peers' frames unmodified.
 async fn relay_legacy_hello(
     mut host: impl AsyncRead + AsyncWrite + Unpin,
     mut phone: TcpStream,
@@ -180,6 +251,7 @@ async fn copy_legacy_hello(
     let fields = hello.fields.as_object_mut().unwrap();
     fields.remove("mux_version");
     fields.remove("max_streams");
+    fields.remove("host_bundle_protocol");
     wire::write(write, &hello.into()).await
 }
 

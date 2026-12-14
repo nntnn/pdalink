@@ -10,7 +10,9 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::{
-    auto, daemon, network_manager,
+    auto, daemon,
+    host_update::Store,
+    network_manager,
     state::{self, PROXY_READY},
     supplicant, system, usb,
     wifi::{DEFAULT_TEST_URL, JoinOptions, Wifi, link_status, load_profile},
@@ -67,11 +69,40 @@ enum Command {
         /// USB policy for automatic and manual connections. Aoa never runs adb.
         #[arg(long, value_enum, default_value_t = usb::Preference::Auto)]
         usb_transport: usb::Preference,
+        #[arg(long, hide = true)]
+        host_update_pilot: Option<PathBuf>,
+    },
+    #[command(hide = true)]
+    HostUpdateGuard {
+        #[arg(value_enum)]
+        action: GuardAction,
+        #[arg(long)]
+        pilot: PathBuf,
     },
     #[command(hide = true)]
     WpaOperation,
     #[command(hide = true)]
     NmOperation,
+}
+
+#[derive(Clone, ValueEnum)]
+enum GuardAction {
+    BeforeStart,
+    Watch,
+}
+
+fn pilot_store(pilot: PathBuf, executable: &str) -> Result<Store> {
+    let expected = pilot.with_file_name(executable);
+    if uzers::get_effective_uid() == 0
+        || uzers::get_effective_uid() != uzers::get_current_uid()
+        || pilot.file_name().and_then(|name| name.to_str()) != Some("pdalink-aoa")
+        || std::env::current_exe()? != expected
+    {
+        return Err(problem(
+            "host updates require the unprivileged AOA pilot installation",
+        ));
+    }
+    Ok(Store::new(pilot))
 }
 
 #[derive(Args)]
@@ -253,7 +284,10 @@ async fn dispatch(command: Command, paths: Paths, cancel: &CancellationToken) ->
         }
         Command::Usb {
             command: UsbCommand::Run { transport },
-        } => usb::run(&paths, transport, cancel).await,
+        } => {
+            usb::run(&paths, transport, None, cancel).await?;
+            Ok(())
+        }
         Command::Proxy {
             command: ProxyCommand::Test(options),
         } => {
@@ -296,7 +330,39 @@ async fn dispatch(command: Command, paths: Paths, cancel: &CancellationToken) ->
         Command::System {
             command: SystemCommand::Status(output),
         } => print_json(&system::status().await?, output.json),
-        Command::Daemon { usb_transport } => daemon::run(paths, usb_transport, cancel).await,
+        Command::Daemon {
+            usb_transport,
+            host_update_pilot,
+        } => {
+            let update = host_update_pilot
+                .map(|pilot| {
+                    if usb_transport != usb::Preference::Aoa {
+                        return Err(problem("host updates require --usb-transport aoa"));
+                    }
+                    pilot_store(pilot, "pdalink-aoa")
+                })
+                .transpose()?;
+            daemon::run(paths, usb_transport, update.as_ref(), cancel).await
+        }
+        Command::HostUpdateGuard { action, pilot } => {
+            let store = pilot_store(pilot, "pdalink-aoa-guard")?;
+            match action {
+                GuardAction::BeforeStart => store.before_start()?,
+                GuardAction::Watch => {
+                    let rolled_back = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => false,
+                        result = store.watch() => result?,
+                    };
+                    if rolled_back {
+                        return Err(problem(
+                            "host update failed its startup health gate. Restored previous host",
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
         Command::WpaOperation => supplicant::authorized_operation().await,
         Command::NmOperation => network_manager::authorized_operation().await,
     }
@@ -452,7 +518,7 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(["pdalink", "daemon"].into_iter().chain(args)).unwrap();
             assert!(
-                matches!(cli.command, Command::Daemon { usb_transport } if usb_transport == expected)
+                matches!(cli.command, Command::Daemon { usb_transport, .. } if usb_transport == expected)
             );
         }
         assert!(Cli::try_parse_from(["pdalink", "daemon", "--usb-transport", "unknown"]).is_err());

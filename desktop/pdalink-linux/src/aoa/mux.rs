@@ -8,11 +8,14 @@ use std::time::Duration;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-use super::wire::{self, Control, DATA_SIZE, Frame, MAX_STREAM_ID, MuxLimits, invalid};
+use super::wire::{
+    self, BundleFrame, BundleMessage, Control, DATA_SIZE, Frame, HostBundleItem, MAX_STREAM_ID,
+    MuxLimits, invalid,
+};
 use super::{DIAL_TIMEOUT, timed_out};
 
 const QUERY_LIMIT: usize = 4096;
@@ -25,9 +28,40 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 pub(super) struct Mux {
     inner: Mutex<Inner>,
     send: mpsc::Sender<Frame>,
+    bundle_send: mpsc::Sender<Frame>,
+    bundle_requests: Mutex<BundleRequests>,
+    hello_id: u32,
     queries: Semaphore,
     cancel: CancellationToken,
     limits: MuxLimits,
+}
+
+struct BundleRequests {
+    next_id: u32,
+    pending: Option<BundleRequest>,
+}
+
+struct BundleRequest {
+    id: u32,
+    response: oneshot::Sender<BundleMessage>,
+}
+
+struct ClearBundleRequest<'a> {
+    requests: &'a Mutex<BundleRequests>,
+    id: u32,
+}
+
+impl Drop for ClearBundleRequest<'_> {
+    fn drop(&mut self) {
+        let mut requests = self.requests.lock().unwrap();
+        if requests
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.id == self.id)
+        {
+            requests.pending = None;
+        }
+    }
 }
 
 struct Inner {
@@ -73,12 +107,19 @@ impl Mux {
     ) -> Arc<Self> {
         // Budget one queued frame per stream across the link (at most 2 MiB of DATA).
         let (send, mut outgoing) = mpsc::channel(limits.max_streams);
+        let (bundle_send, mut bundle_outgoing) = mpsc::channel(1);
         let mux = Arc::new(Self {
             inner: Mutex::new(Inner {
                 next_id: hello_id + 1,
                 streams: HashMap::new(),
             }),
             send,
+            bundle_send,
+            bundle_requests: Mutex::new(BundleRequests {
+                next_id: 1,
+                pending: None,
+            }),
+            hello_id,
             queries: Semaphore::new(1),
             cancel,
             limits,
@@ -89,6 +130,10 @@ impl Mux {
             let receive = async {
                 loop {
                     let frame = wire::read(&mut reader).await?;
+                    if let Frame::Bundle(frame) = frame {
+                        link.receive_bundle(frame);
+                        continue;
+                    }
                     if frame.stream_id() == 0 {
                         // An Android process opening the accessory again has
                         // discarded all state from the previous session.
@@ -103,7 +148,10 @@ impl Mux {
                 }
             };
             let send = async {
-                while let Some(frame) = outgoing.recv().await {
+                while let Some(frame) = tokio::select! {
+                    frame = outgoing.recv() => frame,
+                    frame = bundle_outgoing.recv() => frame,
+                } {
                     wire::write(&mut writer, &frame).await?;
                 }
                 Ok::<_, io::Error>(())
@@ -120,6 +168,79 @@ impl Mux {
 
     pub fn max_streams(&self) -> usize {
         self.limits.max_streams
+    }
+
+    fn receive_bundle(&self, frame: BundleFrame) {
+        if frame.hello_id != self.hello_id {
+            return;
+        }
+        let mut requests = self.bundle_requests.lock().unwrap();
+        if requests
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.id == frame.request_id)
+        {
+            let pending = requests.pending.take().unwrap();
+            let _ = pending.response.send(frame.message);
+        }
+    }
+
+    pub async fn read_bundle(
+        &self,
+        item: HostBundleItem,
+        offset: u64,
+        length: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        if !(1..=DATA_SIZE).contains(&length) {
+            return Err(invalid("invalid AOA bundle request length"));
+        }
+        let (response, receiver) = oneshot::channel();
+        let id = {
+            let mut requests = self.bundle_requests.lock().unwrap();
+            if requests.pending.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "AOA bundle request in progress",
+                ));
+            }
+            let id = requests.next_id;
+            if id > MAX_STREAM_ID {
+                return Err(closed());
+            }
+            requests.next_id += 1;
+            requests.pending = Some(BundleRequest { id, response });
+            id
+        };
+        let _clear = ClearBundleRequest {
+            requests: &self.bundle_requests,
+            id,
+        };
+        let frame = Frame::Bundle(BundleFrame {
+            hello_id: self.hello_id,
+            request_id: id,
+            message: BundleMessage::Get {
+                item,
+                offset,
+                length,
+            },
+        });
+        let exchange = async {
+            self.bundle_send.send(frame).await.map_err(|_| closed())?;
+            match receiver.await.map_err(|_| closed())? {
+                BundleMessage::Data(data) if data.len() <= length => Ok(Some(data)),
+                BundleMessage::End { ok: true } => Ok(None),
+                BundleMessage::End { ok: false } => {
+                    Err(io::Error::other("phone could not read AOA bundle asset"))
+                }
+                _ => Err(invalid("invalid AOA bundle response")),
+            }
+        };
+        tokio::select! {
+            () = self.cancel.cancelled() => Err(closed()),
+            result = timeout(DIAL_TIMEOUT, exchange) => {
+                result.map_err(|_| timed_out("AOA bundle request timed out"))?
+            }
+        }
     }
 
     async fn dispatch(&self, frame: Frame) -> io::Result<()> {

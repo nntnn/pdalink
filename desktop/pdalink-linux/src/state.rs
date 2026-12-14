@@ -10,7 +10,7 @@ use rustix::fs::OFlags;
 use pdalink_core::{CheckState, LinkTransport, Paths, RuntimeState};
 use serde_json::{Value, json};
 
-use crate::app::Result;
+use crate::{app::Result, host_update};
 
 pub const PROXY_READY: &str = "proxy-ready";
 pub const RECOVERING: &str = "recovering-wifi-direct";
@@ -41,12 +41,13 @@ pub fn usb_state_is_live(state_file: &Path) -> bool {
 
 pub fn active(paths: &Paths) -> Result<RuntimeState> {
     let path = paths.state_file();
-    let direct = RuntimeState::load(&path)?;
+    let mut direct = RuntimeState::load(&path)?;
     if usb_state_is_live(&path) {
         let usb = RuntimeState::load(&usb_state_path(&path))?;
         if usb.connection.ready() || (!direct.connection.ready() && usb.mode != "waiting-usb") {
             return Ok(usb);
         }
+        direct.update = usb.update;
     }
     Ok(direct)
 }
@@ -122,6 +123,7 @@ pub fn public(state: &RuntimeState) -> Value {
         "last_resume_at": state.last_resume_at,
         "health": state.health,
         "updated_at": state.updated_at,
+        "update": state.update.clone().unwrap_or_else(|| host_update::observe(None)),
     })
 }
 

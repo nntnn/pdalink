@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="host_bundle_version">호스트 번들 버전 %1$s</string>
+</resources>

@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -51,6 +52,13 @@ final class ProductUsbMux implements Closeable {
     private static final Pattern HOST_ID = Pattern.compile("[A-Za-z0-9.:_-]{1,128}");
     private static final Pattern AUTHORITY = Pattern.compile(
             "(?:[A-Za-z0-9_.-]{1,253}|\\[[0-9A-Fa-f:.]{1,45}\\]):[0-9]{1,5}");
+    private static final ThreadPoolExecutor BUNDLE_IO = new ThreadPoolExecutor(
+            1, 1, 15, TimeUnit.SECONDS, new ArrayBlockingQueue<>(1),
+            task -> ProductUsbNio.thread(task, "PdaLinkProductUsbBundle"));
+
+    static {
+        BUNDLE_IO.allowCoreThreadTimeOut(true);
+    }
 
     interface EgressFactory {
         ProductUsbNio.Egress snapshot();
@@ -59,9 +67,21 @@ final class ProductUsbMux implements Closeable {
     private static final class Outgoing {
         final byte[] bytes;
         final int generation;
+        final boolean bundle;
 
-        Outgoing(byte[] bytes, int generation) {
+        Outgoing(byte[] bytes, int generation, boolean bundle) {
             this.bytes = bytes;
+            this.generation = generation;
+            this.bundle = bundle;
+        }
+    }
+
+    private static final class BundleSession {
+        final int helloId;
+        final int generation;
+
+        BundleSession(int helloId, int generation) {
+            this.helloId = helloId;
             this.generation = generation;
         }
     }
@@ -75,7 +95,11 @@ final class ProductUsbMux implements Closeable {
     private final EgressFactory egress;
     private final ProductUsbNio.Clock clock;
     private final ProductUsbNio.Accounting accounting;
+    private final ProductHostBundle hostBundle;
     private final ArrayBlockingQueue<Outgoing> outgoing;
+    private final Semaphore ordinaryOutputSlots = new Semaphore(MAX_STREAMS);
+    private final AtomicBoolean bundleBusy = new AtomicBoolean();
+    private volatile BundleSession bundleSession;
     private volatile ProductUsbNio nio;
     private volatile Thread writer;
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -120,6 +144,13 @@ final class ProductUsbMux implements Closeable {
             InputStream input, OutputStream output, Closeable link, int proxyPort,
             HostTrust trust, PayloadEncoder encodePayload, EgressFactory egress, ProductUsbNio.Clock clock,
             ProductUsbNio.Accounting accounting) {
+        this(input, output, link, proxyPort, trust, encodePayload, egress, clock, accounting, null);
+    }
+
+    ProductUsbMux(
+            InputStream input, OutputStream output, Closeable link, int proxyPort,
+            HostTrust trust, PayloadEncoder encodePayload, EgressFactory egress, ProductUsbNio.Clock clock,
+            ProductUsbNio.Accounting accounting, ProductHostBundle hostBundle) {
         this.input = ProductUsbFrames.bufferedSource(input);
         this.output = output;
         this.link = link;
@@ -129,7 +160,8 @@ final class ProductUsbMux implements Closeable {
         this.egress = egress;
         this.clock = clock;
         this.accounting = accounting;
-        outgoing = egress == null ? null : new ArrayBlockingQueue<>(MAX_STREAMS);
+        this.hostBundle = hostBundle;
+        outgoing = egress == null ? null : new ArrayBlockingQueue<>(MAX_STREAMS + 1);
     }
 
     void serve() throws IOException {
@@ -144,7 +176,9 @@ final class ProductUsbMux implements Closeable {
             control("device-ready", 0, ready, "", null, generation);
             while (!closed.get()) {
                 ProductUsbFrames.Frame frame = ProductUsbFrames.read(input);
-                if (nio == null) {
+                if (frame.bundle != null) {
+                    requestBundle(frame.bundle);
+                } else if (nio == null) {
                     dispatch(frame);
                 } else {
                     nio.submit(frame);
@@ -216,6 +250,7 @@ final class ProductUsbMux implements Closeable {
     }
 
     private void hello(ProductUsbFrames.Frame frame) throws IOException, JSONException {
+        bundleSession = null;
         if (nio == null) {
             clearStreams();
         } else {
@@ -254,12 +289,55 @@ final class ProductUsbMux implements Closeable {
         if (version2) {
             reply.put("mux_version", MUX_VERSION).put("max_streams", MAX_STREAMS);
         }
+        if (muxApproved && hostBundle != null) {
+            reply.put("host_bundle", hostBundle.offer());
+            if (frame.id > 0 && ProductUsbFrames.protocolInteger(frame.fields, "host_bundle_protocol") == 1) {
+                bundleSession = new BundleSession(frame.id, generation);
+            }
+        }
         control("hello", frame.id, reply, "", null, generation);
         if (muxApproved) {
             trust.negotiated(version2 ? MUX_VERSION : 1, streamLimit, window);
         }
         if (hasIdentity && !approved) {
             trust.requestApproval(approvalId, hostName);
+        }
+    }
+
+    private void requestBundle(ProductUsbFrames.BundleFrame request) {
+        BundleSession session = bundleSession;
+        if (request.kind != ProductUsbFrames.BUNDLE_GET || session == null
+                || request.helloId != session.helloId || !bundleBusy.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            BUNDLE_IO.execute(() -> answerBundle(request, session.generation));
+        } catch (RejectedExecutionException ex) {
+            bundleBusy.set(false);
+        }
+    }
+
+    private void answerBundle(ProductUsbFrames.BundleFrame request, int session) {
+        boolean releaseSlot = true;
+        try {
+            if (closed.get() || generation != session) {
+                return;
+            }
+            byte[] response = hostBundle.respond(request);
+            if (outgoing == null) {
+                bundleBusy.set(false);
+                releaseSlot = false;
+                writeNow(response, null, session);
+            } else if (!closed.get() && generation == session) {
+                // The worker owns the reserved output slot until the writer dequeues it.
+                releaseSlot = !outgoing.offer(new Outgoing(response, session, true));
+            }
+        } catch (IOException ignored) {
+            // writeNow closes the mux after a broken write.
+        } finally {
+            if (releaseSlot) {
+                bundleBusy.set(false);
+            }
         }
     }
 
@@ -381,8 +459,11 @@ final class ProductUsbMux implements Closeable {
             return false;
         }
         try {
-            if (outgoing.offer(new Outgoing(frame, session), WRITE_QUEUE_TIMEOUT_SECS, TimeUnit.SECONDS)) {
-                return true;
+            if (ordinaryOutputSlots.tryAcquire(WRITE_QUEUE_TIMEOUT_SECS, TimeUnit.SECONDS)) {
+                if (outgoing.offer(new Outgoing(frame, session, false))) {
+                    return true;
+                }
+                ordinaryOutputSlots.release();
             }
             close();
             throw new IOException("Product USB output queue timed out");
@@ -396,6 +477,11 @@ final class ProductUsbMux implements Closeable {
         try {
             while (!closed.get()) {
                 Outgoing frame = outgoing.take();
+                if (frame.bundle) {
+                    bundleBusy.set(false);
+                } else {
+                    ordinaryOutputSlots.release();
+                }
                 writeNow(frame.bytes, null, frame.generation);
             }
         } catch (InterruptedException ex) {

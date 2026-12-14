@@ -8,7 +8,7 @@ use std::{
 };
 
 use pdalink_core::{
-    DEFAULT_PROBE_TARGET, LinkTransport, Paths, ProxyEndpoint, RuntimeState,
+    DEFAULT_PROBE_TARGET, HostUpdateStatus, LinkTransport, Paths, ProxyEndpoint, RuntimeState,
     verified_probe_on_interface,
 };
 use pdalink_tun::RouteDnsGuard;
@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     READY_PROBE_INTERVAL,
     app::{Result, problem},
+    host_update,
     state::{self, PROXY_READY},
 };
 
@@ -195,13 +196,9 @@ pub async fn start(paths: &Paths, options: StartOptions, cancel: &CancellationTo
     fs::set_permissions(METHOD_SOCKET, fs::Permissions::from_mode(0o666))?;
     let (state, status) = watch::channel(json!({"mode":"parked","interface":TUN_NAME}));
     let stop_signal = cancel.child_token();
-    let service = serve(listener, status, stop_signal.clone());
-    let tunnel = supervise(
-        options.state_file.unwrap_or_else(|| paths.state_file()),
-        options.routes,
-        state,
-        &stop_signal,
-    );
+    let state_file = options.state_file.unwrap_or_else(|| paths.state_file());
+    let service = serve(listener, status, stop_signal.clone(), &state_file);
+    let tunnel = supervise(state_file.clone(), options.routes, state, &stop_signal);
     // Keep serving the stop request until the tunnel has closed and the kernel
     // has removed its routes, including when the CLI is interrupted.
     tokio::pin!(service, tunnel);
@@ -270,14 +267,26 @@ async fn serve(
     listener: UnixListener,
     status: watch::Receiver<Value>,
     stop: CancellationToken,
+    state_file: &Path,
 ) -> Result<()> {
+    let mut update = host_update::observe(None);
+    let mut poll = tokio::time::interval(CHECK_INTERVAL);
+    poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
-        let (mut socket, credentials) = {
-            let (socket, _) = listener.accept().await?;
-            let credentials = socket.peer_cred()?;
-            (socket, credentials)
+        let (mut socket, _) = tokio::select! {
+            _ = poll.tick() => {
+                let found = system_update(state_file);
+                if found.state == "available" && found.offered != update.offered {
+                    eprintln!("PdaLink system host bundle update available: {}", found.offered.as_deref().unwrap_or_default());
+                }
+                update = found;
+                continue;
+            }
+            accepted = listener.accept() => accepted?,
         };
-        let mode = status.borrow().clone();
+        let credentials = socket.peer_cred()?;
+        let mut mode = status.borrow().clone();
+        mode["update"] = serde_json::to_value(&update)?;
         let stop = stop.clone();
         tokio::spawn(async move {
             let _ = timeout(Duration::from_secs(2), async {
@@ -296,6 +305,21 @@ async fn serve(
             .await;
         });
     }
+}
+
+fn system_update(state_file: &Path) -> HostUpdateStatus {
+    let mut update = host_update::observe(None);
+    if state::usb_state_is_live(state_file)
+        && let Some(usb) = read_runtime_state(&state::usb_state_path(state_file))
+        && usb.transport == LinkTransport::Aoa
+        && let Some(offered) = usb.update.and_then(|status| status.offered)
+    {
+        if host_update::is_newer(&offered) {
+            update.state = "available".into();
+        }
+        update.offered = Some(offered);
+    }
+    update
 }
 
 fn lock_runtime() -> Result<File> {

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use pdalink_core::{ProxyEndpoint, loopback_pac};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use self::mux::Mux;
+pub(crate) use self::wire::HostBundleItem;
 use self::wire::{CAPABILITY, Control, Frame, MAX_STREAM_ID, MuxLimits, RESERVED_STREAMS, invalid};
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -36,13 +37,71 @@ const SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_WAITING: usize = 32;
 const MAX_PROBES_WAITING: usize = 2;
 const PROBE_HOST: &[u8] = b"Host: www.cloudflare.com:443\r\n";
-const PROBE_AGENT: &[u8] =
-    concat!("User-Agent: PdaLink/", env!("CARGO_PKG_VERSION"), "\r\n").as_bytes();
+const PROBE_AGENT: &[u8] = pdalink_core::PROBE_USER_AGENT_HEADER.as_bytes();
 const HEADER_LIMIT: usize = 16 * 1024;
+pub(crate) const HOST_BUNDLE_CHUNK_SIZE: usize = wire::DATA_SIZE;
+pub(crate) const HOST_BUNDLE_SIZE_LIMIT: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HostBundleOffer {
+    pub version: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+impl HostBundleOffer {
+    fn from_hello(fields: &Value) -> Option<Self> {
+        let offer = fields.get("host_bundle")?;
+        let version = offer.get("version")?.as_str()?;
+        let sha256 = offer.get("sha256")?.as_str()?;
+        let size = offer.get("size")?.as_u64()?;
+        if version.is_empty()
+            || version.len() > 128
+            || !version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+            || sha256.len() != 64
+            || !sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !(1..=HOST_BUNDLE_SIZE_LIMIT).contains(&size)
+        {
+            return None;
+        }
+        Some(Self {
+            version: version.to_owned(),
+            sha256: sha256.to_owned(),
+            size,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct HostBundle<'a> {
+    offer: &'a HostBundleOffer,
+    mux: &'a Mux,
+}
+
+impl HostBundle<'_> {
+    pub fn offer(&self) -> &HostBundleOffer {
+        self.offer
+    }
+
+    pub async fn read(
+        &self,
+        item: HostBundleItem,
+        offset: u64,
+        max_len: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.mux.read_bundle(item, offset, max_len).await
+    }
+}
 
 pub(crate) struct Session {
     endpoint: ProxyEndpoint,
     cancel: CancellationToken,
+    mux: Arc<Mux>,
+    offer: Option<HostBundleOffer>,
     #[cfg(test)]
     limits: MuxLimits,
 }
@@ -80,7 +139,7 @@ impl Session {
         host_name: &str,
     ) -> io::Result<Self> {
         let hello_id = 1 + (Uuid::new_v4().as_u128() as u32 % (MAX_STREAM_ID / 2));
-        let limits = tokio::select! {
+        let (limits, offer) = tokio::select! {
             () = cancel.cancelled() => return Err(interrupted()),
             result = timeout(DIAL_TIMEOUT, hello(&mut wire, hello_id, fingerprint, host_name)) => {
                 result.map_err(|_| timed_out("AOA app did not answer. Open PdaLink and approve Product USB."))??
@@ -108,13 +167,14 @@ impl Session {
             stop_http.cancel();
         });
         let monitor = cancel.clone();
+        let health_mux = Arc::clone(&mux);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     () = monitor.cancelled() => break,
                     () = sleep(HEALTH_INTERVAL) => {}
                 }
-                if health(&mux).await.is_err() {
+                if health(&health_mux).await.is_err() {
                     monitor.cancel();
                     break;
                 }
@@ -123,6 +183,8 @@ impl Session {
         Ok(Self {
             endpoint,
             cancel,
+            mux,
+            offer,
             #[cfg(test)]
             limits,
         })
@@ -134,6 +196,13 @@ impl Session {
 
     pub fn is_closed(&self) -> bool {
         self.cancel.is_cancelled()
+    }
+
+    pub fn host_bundle(&self) -> Option<HostBundle<'_>> {
+        Some(HostBundle {
+            offer: self.offer.as_ref()?,
+            mux: &self.mux,
+        })
     }
 
     #[cfg(test)]
@@ -179,7 +248,7 @@ async fn hello(
     id: u32,
     fingerprint: &str,
     host_name: &str,
-) -> io::Result<MuxLimits> {
+) -> io::Result<(MuxLimits, Option<HostBundleOffer>)> {
     wire::write(
         io,
         &Control::new(
@@ -191,7 +260,8 @@ async fn hello(
                 "host_name": host_name,
                 "capabilities": [CAPABILITY],
                 "mux_version": MuxLimits::CURRENT.version,
-                "max_streams": MuxLimits::CURRENT.max_streams
+                "max_streams": MuxLimits::CURRENT.max_streams,
+                "host_bundle_protocol": 1
             }),
         )
         .into(),
@@ -222,7 +292,10 @@ async fn hello(
         {
             return Err(invalid("invalid AOA hello response"));
         }
-        return Ok(MuxLimits::from_peer(&control.fields));
+        return Ok((
+            MuxLimits::from_peer(&control.fields),
+            HostBundleOffer::from_hello(&control.fields),
+        ));
     }
 }
 

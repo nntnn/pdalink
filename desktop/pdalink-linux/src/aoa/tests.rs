@@ -12,9 +12,10 @@ use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 
 use super::*;
-use crate::aoa::wire::DATA_SIZE;
+use crate::aoa::wire::{BundleFrame, BundleMessage, DATA_SIZE};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(12);
+const BUNDLE_DIGEST: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
 #[test]
 fn negotiates_v2_only_when_both_peer_fields_are_supported() {
@@ -124,6 +125,7 @@ async fn loopback_connect_pac_twenty_parallel_streams_and_half_closes() {
         let session = Session::start_on_wire(host, cancel.clone(), "fake-fingerprint", "test")
             .await
             .unwrap();
+        assert!(session.host_bundle().is_none());
 
         let pac = fetch_pac(session.endpoint(), TEST_TIMEOUT, &cancel)
             .await
@@ -193,6 +195,142 @@ async fn saturated_listener_queues_connects_and_still_serves_checks() {
 #[tokio::test]
 async fn v2_saturated_listener_still_serves_checks() {
     check_saturated_listener(MuxLimits::CURRENT).await;
+}
+
+#[test]
+fn ignores_invalid_bundle_offers() {
+    let valid = json!({"version": "0.2.0", "sha256": BUNDLE_DIGEST, "size": 64});
+    assert!(HostBundleOffer::from_hello(&json!({"host_bundle": valid})).is_some());
+    assert!(HostBundleOffer::from_hello(&json!({})).is_none());
+    for (field, malformed) in [
+        ("version", json!("bad\nversion")),
+        ("version", json!("x".repeat(129))),
+        ("sha256", json!(BUNDLE_DIGEST.to_uppercase())),
+        ("size", json!(0)),
+        ("size", json!(1.0)),
+        ("size", json!(HOST_BUNDLE_SIZE_LIMIT + 1)),
+    ] {
+        let mut offer = valid.clone();
+        offer[field] = malformed;
+        assert!(HostBundleOffer::from_hello(&json!({"host_bundle": offer})).is_none());
+    }
+}
+
+#[tokio::test]
+async fn bundle_pull_and_health_work_with_all_connect_slots_held() {
+    check(async {
+        let cancel = CancellationToken::new();
+        let (host, phone) = tokio::io::duplex(32 * 1024);
+        let data: Vec<u8> = (0..DATA_SIZE * 2 + 17).map(|i| i as u8).collect();
+        let limits = MuxLimits {
+            max_streams: 3,
+            ..MuxLimits::CURRENT
+        };
+        let peer = tokio::spawn(emulate_phone_with_bundle(
+            phone,
+            Arc::new(AtomicUsize::new(0)),
+            limits,
+            Some(data.clone()),
+        ));
+        let session = Session::start_on_wire(host, cancel, "fake-fingerprint", "test")
+            .await
+            .unwrap();
+        let endpoint = session.endpoint();
+        let _ordinary = tunnel(endpoint, "held.example:443", b"").await.unwrap();
+        let _probe = tunnel(endpoint, "www.cloudflare.com:443", b"")
+            .await
+            .unwrap();
+        let bundle = session.host_bundle().unwrap();
+        assert_eq!(bundle.offer().version, "0.2.0");
+        assert_eq!(bundle.offer().sha256, BUNDLE_DIGEST);
+        assert_eq!(bundle.offer().size, data.len() as u64);
+        let (downloaded, probe) = tokio::join!(
+            bundle.read(HostBundleItem::Binary, DATA_SIZE as u64, DATA_SIZE),
+            health(&session.mux),
+        );
+        assert_eq!(downloaded.unwrap().unwrap(), data[DATA_SIZE..DATA_SIZE * 2]);
+        assert!(probe.is_ok());
+        assert_eq!(
+            bundle
+                .read(HostBundleItem::Binary, (DATA_SIZE * 2) as u64, DATA_SIZE)
+                .await
+                .unwrap()
+                .unwrap(),
+            data[DATA_SIZE * 2..]
+        );
+        assert!(
+            bundle
+                .read(HostBundleItem::Binary, data.len() as u64, DATA_SIZE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(session);
+        assert!(peer.await.unwrap().is_err());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn bundle_reply_is_bound_to_hello_request_and_credit() {
+    let (host, mut phone) = tokio::io::duplex(32 * 1024);
+    let cancel = CancellationToken::new();
+    let mux = Mux::start(host, cancel.clone(), 9, MuxLimits::CURRENT);
+    let _stop = cancel.clone().drop_guard();
+    let (expired, expired_id) =
+        tokio::join!(mux.read_bundle(HostBundleItem::Manifest, 0, 4), async {
+            read_bundle_request(&mut phone).await.request_id
+        },);
+    assert_eq!(expired.unwrap_err().kind(), io::ErrorKind::TimedOut);
+
+    let (reply, valid_request) =
+        tokio::join!(mux.read_bundle(HostBundleItem::Signature, 256, 3), async {
+            let request = read_bundle_request(&mut phone).await;
+            assert_eq!(request.hello_id, 9);
+            assert_ne!(request.request_id, expired_id);
+            assert!(matches!(
+                request.message,
+                BundleMessage::Get {
+                    item: HostBundleItem::Signature,
+                    offset: 256,
+                    length: 3,
+                }
+            ));
+            for (hello_id, request_id, data) in [
+                (request.hello_id, expired_id, b"old"),
+                (8, request.request_id, b"old"),
+                (request.hello_id, request.request_id, b"new"),
+            ] {
+                let frame = Frame::Bundle(BundleFrame {
+                    hello_id,
+                    request_id,
+                    message: BundleMessage::Data(data.to_vec()),
+                });
+                wire::write(&mut phone, &frame).await.unwrap();
+            }
+            request.request_id
+        },);
+    assert_eq!(reply.unwrap().unwrap(), b"new");
+
+    let (oversized, ()) = tokio::join!(mux.read_bundle(HostBundleItem::Binary, 3, 2), async {
+        let request = read_bundle_request(&mut phone).await;
+        assert!(request.request_id > valid_request);
+        let frame = Frame::Bundle(BundleFrame {
+            hello_id: request.hello_id,
+            request_id: request.request_id,
+            message: BundleMessage::Data(vec![0; 3]),
+        });
+        wire::write(&mut phone, &frame).await.unwrap();
+    },);
+    assert_eq!(oversized.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert!(!cancel.is_cancelled());
+}
+
+async fn read_bundle_request(io: &mut DuplexStream) -> BundleFrame {
+    match wire::read(io).await.unwrap() {
+        Frame::Bundle(frame) => frame,
+        unexpected => panic!("expected a bundle request, got {unexpected:?}"),
+    }
 }
 
 async fn check_saturated_listener(limits: MuxLimits) {
@@ -597,9 +735,18 @@ struct SimStream {
 }
 
 async fn emulate_phone(
+    io: DuplexStream,
+    half_closed: Arc<AtomicUsize>,
+    limits: MuxLimits,
+) -> io::Result<()> {
+    emulate_phone_with_bundle(io, half_closed, limits, None).await
+}
+
+async fn emulate_phone_with_bundle(
     mut io: DuplexStream,
     half_closed: Arc<AtomicUsize>,
     limits: MuxLimits,
+    bundle: Option<Vec<u8>>,
 ) -> io::Result<()> {
     let intro = read_control(&mut io, "hello").await?;
     let mut last_id = intro.stream_id;
@@ -615,6 +762,12 @@ async fn emulate_phone(
         fields["mux_version"] = json!(limits.version);
         fields["max_streams"] = json!(limits.max_streams);
     }
+    if let Some(bundle) = &bundle {
+        assert_eq!(intro.fields["host_bundle_protocol"], 1);
+        fields["host_bundle"] = json!({
+            "version": "0.2.0", "sha256": BUNDLE_DIGEST, "size": bundle.len()
+        });
+    }
     control(&mut io, intro.stream_id, "hello", fields).await?;
 
     let mut streams = HashMap::new();
@@ -622,6 +775,40 @@ async fn emulate_phone(
         let frame = wire::read(&mut io).await?;
         let id = frame.stream_id();
         let stream = match frame {
+            Frame::Bundle(BundleFrame {
+                hello_id,
+                request_id,
+                message,
+            }) => {
+                assert_eq!(hello_id, intro.stream_id);
+                let data = bundle.as_deref().expect("no bundle requests to old phone");
+                let BundleMessage::Get {
+                    item: HostBundleItem::Binary,
+                    offset,
+                    length,
+                } = message
+                else {
+                    panic!("unexpected bundle frame {message:?}");
+                };
+                let offset = usize::try_from(offset).unwrap();
+                let message = if offset < data.len() {
+                    BundleMessage::Data(data[offset..data.len().min(offset + length)].to_vec())
+                } else {
+                    BundleMessage::End {
+                        ok: offset == data.len(),
+                    }
+                };
+                wire::write(
+                    &mut io,
+                    &Frame::Bundle(BundleFrame {
+                        hello_id,
+                        request_id,
+                        message,
+                    }),
+                )
+                .await?;
+                continue;
+            }
             Frame::Control(message) => match message.kind.as_str() {
                 "stream-open" => {
                     assert!(id > last_id);

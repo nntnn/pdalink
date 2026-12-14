@@ -1876,7 +1876,7 @@ dependencies = [
 
 [[package]]
 name = "pdalink-linux"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "clap",
@@ -1885,12 +1885,15 @@ dependencies = [
  "nusb",
  "pdalink-core",
  "pdalink-tun",
+ "ring",
  "rqrr",
  "rtnetlink 0.18.1",
  "rustix",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tun",
