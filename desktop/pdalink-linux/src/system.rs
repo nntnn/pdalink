@@ -2,16 +2,17 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
     net::Ipv4Addr,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use pdalink_core::{
-    DEFAULT_PROBE_TARGET, Paths, ProxyEndpoint, RuntimeState, verified_probe_on_interface,
+    DEFAULT_PROBE_TARGET, LinkTransport, Paths, ProxyEndpoint, RuntimeState,
+    verified_probe_on_interface,
 };
 use pdalink_tun::RouteDnsGuard;
-use rustix::fs::OFlags;
+use rustix::fs::{OFlags, major, minor};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
@@ -19,7 +20,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
     process::Command,
     sync::watch,
-    time::{Instant, sleep, timeout},
+    time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -38,6 +39,10 @@ const MTU: u16 = 1400;
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+// The USB supervisor retries a failed probe after 2 s. Allow a few retries
+// through transient AOA slot saturation, with a hard cap on retaining the TUN.
+const AOA_PROBE_RETRY: Duration = Duration::from_secs(2);
+const AOA_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(clap::Args)]
 pub struct StartOptions {
@@ -53,6 +58,116 @@ pub struct StartOptions {
 struct Route {
     dev: String,
     gateway: Option<Ipv4Addr>,
+}
+
+#[derive(PartialEq)]
+struct ReadyLink {
+    proxy: ProxyEndpoint,
+    route: Route,
+    aoa: bool,
+}
+
+// The USB status file predates session IDs. The live lock owner, its listening
+// socket and its open USB device identify an AOA session without changing the pilot.
+struct AoaSession {
+    owner: u32,
+    listener_fd: PathBuf,
+    listener: PathBuf,
+    usb_fd: PathBuf,
+    usb_device: PathBuf,
+    usb_identity: (u64, u64),
+}
+
+impl AoaSession {
+    fn capture(state_file: &Path, proxy: ProxyEndpoint) -> Option<Self> {
+        let owner = usb_lock_owner(state_file)?;
+        let addr = proxy.address();
+        let local = format!(
+            "{:08X}:{:04X}",
+            u32::from_le_bytes(addr.ip().octets()),
+            addr.port()
+        );
+        let table = fs::read_to_string("/proc/net/tcp").ok()?;
+        let inode = table.lines().skip(1).find_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            (fields.nth(1)? == local && fields.nth(1)? == "0A")
+                .then(|| fields.nth(5))
+                .flatten()
+        })?;
+        let listener = PathBuf::from(format!("socket:[{inode}]"));
+        let mut listener_fd = None;
+        let mut usb = None;
+        for entry in fs::read_dir(format!("/proc/{owner}/fd")).ok()?.flatten() {
+            let fd = entry.path();
+            let Ok(target) = fs::read_link(&fd) else {
+                continue;
+            };
+            if target == listener {
+                listener_fd = Some(fd);
+            } else if target.starts_with("/dev/bus/usb") {
+                if let Some(identity) = accessory_identity(&target) {
+                    usb = Some((fd, target, identity));
+                }
+            }
+        }
+        let (usb_fd, usb_device, usb_identity) = usb?;
+        let session = Self {
+            owner,
+            listener_fd: listener_fd?,
+            listener,
+            usb_fd,
+            usb_device,
+            usb_identity,
+        };
+        session.is_live(state_file).then_some(session)
+    }
+
+    fn is_live(&self, state_file: &Path) -> bool {
+        usb_lock_owner(state_file) == Some(self.owner)
+            && fs::read_link(&self.listener_fd).ok().as_ref() == Some(&self.listener)
+            && fs::read_link(&self.usb_fd).ok().as_ref() == Some(&self.usb_device)
+            && accessory_identity(&self.usb_device) == Some(self.usb_identity)
+    }
+}
+
+fn usb_lock_owner(state_file: &Path) -> Option<u32> {
+    let meta = fs::symlink_metadata(state::usb_lock_path(state_file)).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let id = format!(
+        "{:02x}:{:02x}:{}",
+        major(meta.dev()),
+        minor(meta.dev()),
+        meta.ino()
+    );
+    fs::read_to_string("/proc/locks")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            if fields.nth(1)? != "FLOCK" || fields.nth(1)? != "WRITE" {
+                return None;
+            }
+            let owner = fields.next()?.parse().ok()?;
+            (fields.next()? == id).then_some(owner)
+        })
+}
+
+fn accessory_identity(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.file_type().is_char_device() {
+        return None;
+    }
+    let sys = PathBuf::from(format!(
+        "/sys/dev/char/{}:{}",
+        major(meta.rdev()),
+        minor(meta.rdev())
+    ));
+    let vendor = fs::read_to_string(sys.join("idVendor")).ok()?;
+    let product = fs::read_to_string(sys.join("idProduct")).ok()?;
+    (vendor.trim() == "18d1" && matches!(product.trim(), "2d00" | "2d01"))
+        .then_some((meta.dev(), meta.ino()))
 }
 
 fn ipv4_prefix(raw: &str) -> std::result::Result<String, &'static str> {
@@ -230,30 +345,34 @@ async fn supervise(
 ) -> Result<()> {
     let mut retry = Instant::now();
     while !stop.is_cancelled() {
-        let Some((proxy, route)) = ready_link(&state_file).await else {
+        let Some(link) = ready_link(&state_file).await else {
             if wait_or_stop(CHECK_INTERVAL, stop).await {
                 break;
             }
             continue;
         };
-        if Instant::now() < retry || !healthy(proxy, &route, stop).await {
+        if Instant::now() < retry || !healthy(link.proxy, &link.route, stop).await {
             if wait_or_stop(CHECK_INTERVAL, stop).await {
                 break;
             }
             continue;
         }
+        let aoa = link
+            .aoa
+            .then(|| AoaSession::capture(&state_file, link.proxy))
+            .flatten();
         let session = stop.child_token();
         match tokio::select! {
             biased;
             () = stop.cancelled() => break,
-            result = open_tun(&routes, proxy, &route) => result,
+            result = open_tun(&routes, link.proxy, &link.route) => result,
         } {
             Ok(device) => {
                 status.send_replace(json!({"mode":"active","interface":TUN_NAME}));
                 let engine = pdalink_tun::run(
                     device,
                     MTU,
-                    proxy.address(),
+                    link.proxy.address(),
                     VIRTUAL_DNS,
                     RouteDnsGuard::default(),
                     &session,
@@ -261,7 +380,7 @@ async fn supervise(
                 tokio::pin!(engine);
                 let result = tokio::select! {
                     result = &mut engine => result,
-                    () = watch_link(&state_file, proxy, &route, stop) => {
+                    () = watch_link(&state_file, &link, aoa.as_ref(), stop) => {
                         session.cancel();
                         engine.await
                     }
@@ -283,7 +402,7 @@ async fn supervise(
     Ok(())
 }
 
-fn read_ready_proxy(state_file: &Path) -> Option<ProxyEndpoint> {
+fn read_runtime_state(state_file: &Path) -> Option<RuntimeState> {
     // A privileged reader follows a regular, bounded file atomically replaced by the client.
     let file = OpenOptions::new()
         .read(true)
@@ -298,23 +417,28 @@ fn read_ready_proxy(state_file: &Path) -> Option<ProxyEndpoint> {
     if data.len() > 65_536 {
         return None;
     }
-    let state: RuntimeState = serde_json::from_slice(&data).ok()?;
+    serde_json::from_slice(&data).ok()
+}
+
+fn ready_proxy(state: &RuntimeState) -> Option<ProxyEndpoint> {
     if state.mode != PROXY_READY || !state.connection.ready() {
         return None;
     }
     state.proxy_url.parse().ok()
 }
 
-async fn ready_link(state_file: &Path) -> Option<(ProxyEndpoint, Route)> {
-    let usb = if state::usb_state_is_live(state_file) {
-        read_ready_proxy(&state::usb_state_path(state_file))
-            .filter(|proxy| proxy.address().ip().is_loopback())
-    } else {
-        None
-    };
-    let proxy = usb.or_else(|| read_ready_proxy(state_file))?;
+async fn ready_link(state_file: &Path) -> Option<ReadyLink> {
+    let usb = state::usb_state_is_live(state_file)
+        .then(|| read_runtime_state(&state::usb_state_path(state_file)))
+        .flatten();
+    let usb_proxy = usb
+        .as_ref()
+        .and_then(ready_proxy)
+        .filter(|proxy| proxy.address().ip().is_loopback());
+    let aoa = usb_proxy.is_some() && usb.is_some_and(|usb| usb.transport == LinkTransport::Aoa);
+    let proxy = usb_proxy.or_else(|| ready_proxy(&read_runtime_state(state_file)?))?;
     let route = route_to(proxy).await?;
-    (route.gateway.is_none() && route.dev != TUN_NAME).then_some((proxy, route))
+    (route.gateway.is_none() && route.dev != TUN_NAME).then_some(ReadyLink { proxy, route, aoa })
 }
 
 async fn route_to(proxy: ProxyEndpoint) -> Option<Route> {
@@ -334,23 +458,147 @@ async fn healthy(proxy: ProxyEndpoint, route: &Route, stop: &CancellationToken) 
         .is_ok_and(|state| state.ready())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LinkObservation {
+    Ready,
+    Recovering,
+    Changed,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum TunnelDecision {
+    Keep(Option<Instant>),
+    TearDown,
+}
+
+fn tunnel_decision(
+    link: LinkObservation,
+    probe_ok: bool,
+    allow_grace: bool,
+    failed_since: Option<Instant>,
+    now: Instant,
+) -> TunnelDecision {
+    use TunnelDecision::{Keep, TearDown};
+    if link == LinkObservation::Changed
+        || failed_since.is_some_and(|start| now - start >= AOA_GRACE)
+    {
+        return TearDown;
+    }
+    if link == LinkObservation::Ready && probe_ok {
+        return Keep(None);
+    }
+    if allow_grace {
+        return Keep(Some(failed_since.unwrap_or(now)));
+    }
+    TearDown
+}
+
+async fn observe_link(
+    state_file: &Path,
+    link: &ReadyLink,
+    aoa: Option<&AoaSession>,
+) -> LinkObservation {
+    use LinkObservation::{Changed, Ready};
+    let Some(aoa) = aoa else {
+        return if ready_link(state_file).await.as_ref() == Some(link) {
+            Ready
+        } else {
+            Changed
+        };
+    };
+    let Some(usb) = read_runtime_state(&state::usb_state_path(state_file)) else {
+        return Changed;
+    };
+    let observed = observe_usb_state(&usb, link.proxy);
+    if observed == Changed
+        || !aoa.is_live(state_file)
+        || route_to(link.proxy).await.as_ref() != Some(&link.route)
+    {
+        return Changed;
+    }
+    observed
+}
+
+fn observe_usb_state(usb: &RuntimeState, proxy: ProxyEndpoint) -> LinkObservation {
+    use LinkObservation::{Changed, Ready, Recovering};
+    if usb.transport != LinkTransport::Aoa
+        || usb.proxy_url.parse().ok() != Some(proxy)
+        || usb.local_port != proxy.address().port()
+    {
+        return Changed;
+    }
+    if ready_proxy(usb) == Some(proxy) {
+        Ready
+    } else if usb.mode == "recovering-usb" && usb.last_error_code == "usb-https-probe" {
+        Recovering
+    } else {
+        Changed
+    }
+}
+
 async fn watch_link(
     state_file: &Path,
-    proxy: ProxyEndpoint,
-    route: &Route,
+    link: &ReadyLink,
+    aoa: Option<&AoaSession>,
     stop: &CancellationToken,
 ) {
-    let mut next_probe = Instant::now() + READY_PROBE_INTERVAL;
-    while !wait_or_stop(CHECK_INTERVAL, stop).await {
-        if ready_link(state_file).await.as_ref() != Some(&(proxy, route.clone())) {
-            return;
-        }
-        if Instant::now() >= next_probe {
-            if !healthy(proxy, route, stop).await {
+    let now = Instant::now();
+    let mut check = interval_at(now + CHECK_INTERVAL, CHECK_INTERVAL);
+    check.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut next_probe = now + READY_PROBE_INTERVAL;
+    let mut probe = None;
+    let mut probe_ok = true;
+    let mut failed_since = None;
+
+    loop {
+        let deadline = failed_since.map(|start| start + AOA_GRACE);
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            () = async { sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
+                eprintln!("AOA TUN health grace expired");
                 return;
             }
-            next_probe = Instant::now() + READY_PROBE_INTERVAL;
+            ok = async { probe.as_mut().unwrap().await }, if probe.is_some() => {
+                probe = None;
+                probe_ok = ok;
+                next_probe = Instant::now() + if ok { READY_PROBE_INTERVAL } else { AOA_PROBE_RETRY };
+            }
+            _ = check.tick() => {}
+            () = sleep_until(next_probe), if probe.is_none() => {
+                probe = Some(Box::pin(healthy(link.proxy, &link.route, stop)));
+                continue;
+            }
         }
+
+        let observation = observe_link(state_file, link, aoa);
+        let observed = if let Some(deadline) = deadline {
+            match timeout_at(deadline, observation).await {
+                Ok(observed) => observed,
+                Err(_) => {
+                    eprintln!("AOA TUN health grace expired");
+                    return;
+                }
+            }
+        } else {
+            observation.await
+        };
+        let now = Instant::now();
+        let TunnelDecision::Keep(since) =
+            tunnel_decision(observed, probe_ok, aoa.is_some(), failed_since, now)
+        else {
+            if failed_since.is_some() {
+                eprintln!("AOA TUN link changed or health grace expired");
+            }
+            return;
+        };
+        if since.is_some() && failed_since.is_none() {
+            eprintln!("AOA TUN health grace started ({observed:?}, system probe OK: {probe_ok})");
+            next_probe = next_probe.min(now + AOA_PROBE_RETRY);
+        } else if since.is_none() && failed_since.is_some() {
+            eprintln!("AOA TUN health recovered during grace");
+        }
+        failed_since = since;
     }
 }
 
@@ -420,4 +668,85 @@ async fn network(program: &str, args: &[&str]) -> Result<Vec<u8>> {
         )));
     }
     Ok(output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LinkObservation::*, TunnelDecision::*, *};
+
+    #[test]
+    fn first_probe_or_usb_failure_keeps_the_tunnel() {
+        let now = Instant::now();
+        assert_eq!(
+            tunnel_decision(Ready, false, true, None, now),
+            Keep(Some(now))
+        );
+        assert_eq!(
+            tunnel_decision(Recovering, true, true, None, now),
+            Keep(Some(now))
+        );
+        assert_eq!(tunnel_decision(Ready, false, false, None, now), TearDown);
+    }
+
+    #[test]
+    fn continuous_failure_expires_the_grace() {
+        let start = Instant::now();
+        assert_eq!(
+            tunnel_decision(
+                Recovering,
+                false,
+                true,
+                Some(start),
+                start + Duration::from_secs(9)
+            ),
+            Keep(Some(start))
+        );
+        assert_eq!(
+            tunnel_decision(Recovering, false, true, Some(start), start + AOA_GRACE),
+            TearDown
+        );
+        assert_eq!(
+            tunnel_decision(
+                Ready,
+                false,
+                true,
+                Some(start),
+                start + Duration::from_secs(11)
+            ),
+            TearDown
+        );
+    }
+
+    #[test]
+    fn replacement_port_tears_down_immediately() {
+        let start = Instant::now();
+        let proxy: ProxyEndpoint = "http://127.0.0.1:38515".parse().unwrap();
+        let replacement = RuntimeState {
+            transport: LinkTransport::Aoa,
+            proxy_url: "http://127.0.0.1:38516".into(),
+            local_port: 38516,
+            mode: "recovering-usb".into(),
+            last_error_code: "usb-https-probe".into(),
+            ..RuntimeState::default()
+        };
+        let observed = observe_usb_state(&replacement, proxy);
+        assert_eq!(
+            tunnel_decision(observed, true, true, Some(start), start),
+            TearDown
+        );
+    }
+
+    #[test]
+    fn success_clears_the_grace() {
+        let start = Instant::now();
+        let now = start + AOA_PROBE_RETRY;
+        assert_eq!(
+            tunnel_decision(Ready, true, true, Some(start), now),
+            Keep(None)
+        );
+        assert_eq!(
+            tunnel_decision(Ready, false, true, None, now),
+            Keep(Some(now))
+        );
+    }
 }
