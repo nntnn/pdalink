@@ -153,12 +153,230 @@ async fn loopback_connect_pac_twenty_parallel_streams_and_half_closes() {
 }
 
 #[tokio::test]
+async fn saturated_listener_queues_connects_and_still_serves_checks() {
+    check(async {
+        let cancel = CancellationToken::new();
+        let (host, phone) = tokio::io::duplex(32 * 1024);
+        let peer = tokio::spawn(emulate_phone(phone, Arc::new(AtomicUsize::new(0))));
+        let session = Session::start_on_wire(host, cancel.clone(), "fake-fingerprint", "test")
+            .await
+            .unwrap();
+        let endpoint = session.endpoint();
+
+        // 61 and 62 ordinary streams are admitted. 63, 64 and 65 stay
+        // connected while all data slots are held.
+        let mut active = Vec::new();
+        for _ in 0..MAX_DATA_STREAMS {
+            active.push(tunnel(endpoint, "held.example:443", b"").await.unwrap());
+        }
+        let mut first = send_request(
+            endpoint,
+            b"CONNECT held.example:443 HTTP/1.1\r\nHost: held.example:443\r\n\r\nqueued payload",
+        )
+        .await
+        .unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), first.readable())
+                .await
+                .is_err()
+        );
+        let mut next = send_request(
+            endpoint,
+            b"CONNECT held.example:443 HTTP/1.1\r\nHost: held.example:443\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), next.readable())
+                .await
+                .is_err()
+        );
+
+        let mut last = send_request(
+            endpoint,
+            b"CONNECT held.example:443 HTTP/1.1\r\nHost: held.example:443\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), last.readable())
+                .await
+                .is_err()
+        );
+
+        let pac = fetch_pac(endpoint, DIAL_TIMEOUT, &cancel).await.unwrap();
+        assert!(pac.contains(&endpoint.to_string()));
+
+        let modern_probe = [
+            &b"CONNECT www.cloudflare.com:443 HTTP/1.1\r\n"[..],
+            PROBE_HOST,
+            PROBE_AGENT,
+            b"\r\n",
+        ]
+        .concat();
+        let mut probe = send_request(endpoint, &modern_probe).await.unwrap();
+        expect_connected(&mut probe).await.unwrap();
+        let mut health = send_request(endpoint, b"GET /health HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        health.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(answer.ends_with("\r\n\r\nok"));
+        probe.shutdown().await.unwrap();
+        assert_eq!(probe.read(&mut [0]).await.unwrap(), 0);
+
+        // This is the exact CONNECT format from the installed system build.
+        let mut legacy = tunnel(endpoint, "www.cloudflare.com:443", b"")
+            .await
+            .unwrap();
+        legacy.shutdown().await.unwrap();
+        assert_eq!(legacy.read(&mut [0]).await.unwrap(), 0);
+
+        let mut released = active.pop().unwrap();
+        released.shutdown().await.unwrap();
+        assert_eq!(released.read(&mut [0]).await.unwrap(), 0);
+        expect_connected(&mut first).await.unwrap();
+        let mut buffered = [0; 14];
+        first.read_exact(&mut buffered).await.unwrap();
+        assert_eq!(&buffered, b"queued payload");
+
+        assert_eq!(next.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(last.read(&mut [0]).await.unwrap(), 0);
+        assert!(!session.is_closed());
+        drop(session);
+        assert!(peer.await.unwrap().is_err());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_bounds_waiters_and_counts_overflow_and_timeouts() {
+    let lane = Lane::new(MAX_DATA_STREAMS, MAX_WAITING);
+    let active = lane
+        .active
+        .acquire_many(MAX_DATA_STREAMS as u32)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + QUEUE_TIMEOUT;
+
+    let mut waiting = Vec::new();
+    for _ in 0..MAX_WAITING {
+        let mut request = Box::pin(lane.acquire(deadline));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        waiting.push(request);
+    }
+    assert!(lane.acquire(deadline).await.is_none());
+    assert_eq!(lane.counts(), [33, 32, 1, 0]);
+    tokio::time::advance(QUEUE_TIMEOUT).await;
+    for request in waiting {
+        assert!(request.await.is_none());
+    }
+    assert_eq!(lane.counts(), [33, 32, 1, 32]);
+    drop(active);
+    assert!(lane.acquire(Instant::now() + QUEUE_TIMEOUT).await.is_some());
+    assert_eq!(lane.waiting.available_permits(), MAX_WAITING);
+}
+
+#[tokio::test(start_paused = true)]
+async fn resets_both_kinds_of_stranded_half_closed_streams() {
+    for local_fin in [true, false] {
+        let (host, mut phone) = tokio::io::duplex(32 * 1024);
+        let cancel = CancellationToken::new();
+        let mux = Mux::start(host, cancel.clone(), 0);
+        let opening =
+            tokio::spawn(async move { mux.connect("half-close.example:443", None).await });
+        let id = read_control(&mut phone, "stream-open")
+            .await
+            .unwrap()
+            .stream_id;
+        control(&mut phone, id, "stream-opened", json!({}))
+            .await
+            .unwrap();
+        let stream = opening.await.unwrap().unwrap();
+
+        let (mut client, proxy) = tokio::io::duplex(32 * 1024);
+        let (read, write) = tokio::io::split(proxy);
+        let relay = tokio::spawn(async move { stream.relay(read, write, None).await });
+        if local_fin {
+            client.shutdown().await.unwrap();
+            assert_eq!(
+                read_control(&mut phone, "stream-close")
+                    .await
+                    .unwrap()
+                    .stream_id,
+                id
+            );
+        } else {
+            control(&mut phone, id, "stream-close", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        }
+        let start = Instant::now();
+        assert_eq!(
+            read_control(&mut phone, "stream-error")
+                .await
+                .unwrap()
+                .stream_id,
+            id
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        assert_eq!(
+            relay.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        assert!(!cancel.is_cancelled());
+        cancel.cancel();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn payload_activity_postpones_idle_reaping() {
+    let (host, mut phone) = tokio::io::duplex(32 * 1024);
+    let cancel = CancellationToken::new();
+    let mux = Mux::start(host, cancel.clone(), 0);
+    let opening = tokio::spawn(async move { mux.connect("idle.example:443", None).await });
+    let id = read_control(&mut phone, "stream-open")
+        .await
+        .unwrap()
+        .stream_id;
+    control(&mut phone, id, "stream-opened", json!({}))
+        .await
+        .unwrap();
+    let stream = opening.await.unwrap().unwrap();
+    let (mut client, proxy) = tokio::io::duplex(32 * 1024);
+    let (read, write) = tokio::io::split(proxy);
+    let relay = tokio::spawn(async move { stream.relay(read, write, None).await });
+
+    tokio::time::advance(Duration::from_secs(14 * 60)).await;
+    client.write_all(b"still active").await.unwrap();
+    assert_eq!(read_data(&mut phone, id).await.unwrap(), b"still active");
+    let activity = Instant::now();
+    assert_eq!(
+        read_control(&mut phone, "stream-error")
+            .await
+            .unwrap()
+            .stream_id,
+        id
+    );
+    assert_eq!(activity.elapsed(), Duration::from_secs(15 * 60));
+    assert_eq!(
+        relay.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(!cancel.is_cancelled());
+    cancel.cancel();
+}
+
+#[tokio::test]
 async fn uploader_waits_until_peer_returns_credit() {
     check(async {
         let (host, mut phone) = tokio::io::duplex(32 * 1024);
         let cancel = CancellationToken::new();
         let mux = Mux::start(host, cancel.clone(), 0);
-        let opening = tokio::spawn(async move { mux.connect("window.example:443").await });
+        let opening = tokio::spawn(async move { mux.connect("window.example:443", None).await });
         let id = read_control(&mut phone, "stream-open")
             .await
             .unwrap()
@@ -169,7 +387,7 @@ async fn uploader_waits_until_peer_returns_credit() {
         let stream = opening.await.unwrap().unwrap();
         let (mut client, proxy) = tokio::io::duplex(WINDOW * 2);
         let (read, write) = tokio::io::split(proxy);
-        let relay = tokio::spawn(async move { stream.relay(read, write).await });
+        let relay = tokio::spawn(async move { stream.relay(read, write, None).await });
         client.write_all(&vec![22; WINDOW + 1]).await.unwrap();
         client.shutdown().await.unwrap();
 
@@ -209,7 +427,7 @@ async fn rejects_data_after_receive_credit_is_exhausted() {
         let (host, mut phone) = tokio::io::duplex(32 * 1024);
         let cancel = CancellationToken::new();
         let mux = Mux::start(host, cancel.clone(), 0);
-        let opening = tokio::spawn(async move { mux.connect("window.example:443").await });
+        let opening = tokio::spawn(async move { mux.connect("window.example:443", None).await });
         let id = read_control(&mut phone, "stream-open")
             .await
             .unwrap()
@@ -249,15 +467,25 @@ async fn tunnel(
     authority: &str,
     first_data: &[u8],
 ) -> io::Result<TcpStream> {
-    let mut stream = TcpStream::connect(endpoint.address()).await?;
     let mut request =
         format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").into_bytes();
     request.extend_from_slice(first_data);
-    stream.write_all(&request).await?;
+    let mut stream = send_request(endpoint, &request).await?;
+    expect_connected(&mut stream).await?;
+    Ok(stream)
+}
+
+async fn send_request(endpoint: ProxyEndpoint, request: &[u8]) -> io::Result<TcpStream> {
+    let mut stream = TcpStream::connect(endpoint.address()).await?;
+    stream.write_all(request).await?;
+    Ok(stream)
+}
+
+async fn expect_connected(stream: &mut TcpStream) -> io::Result<()> {
     let mut reply = [0; b"HTTP/1.1 200 Connection Established\r\n\r\n".len()];
     stream.read_exact(&mut reply).await?;
     assert_eq!(&reply, b"HTTP/1.1 200 Connection Established\r\n\r\n");
-    Ok(stream)
+    Ok(())
 }
 
 struct SimStream {
@@ -294,10 +522,8 @@ async fn emulate_phone(mut io: DuplexStream, half_closed: Arc<AtomicUsize>) -> i
                 "stream-open" => {
                     assert!(id > last_id);
                     last_id = id;
+                    assert!(streams.len() < MAX_STREAMS);
                     match message.fields["target"].as_str() {
-                        Some("proxy-pac") => {
-                            query_result(&mut io, id, b"function FindProxyForURL(url, host) { return \"PROXY 127.0.0.1:8787; DIRECT\"; }").await?;
-                        }
                         Some("health") => query_result(&mut io, id, b"ok").await?,
                         Some("connect") => {
                             let authority =

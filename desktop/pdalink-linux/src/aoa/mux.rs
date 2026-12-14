@@ -1,22 +1,31 @@
 use std::collections::{HashMap, VecDeque};
+use std::future::pending;
 use std::io;
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use super::wire::{self, Control, DATA_SIZE, Frame, MAX_STREAM_ID, WINDOW, invalid};
+use super::{DIAL_TIMEOUT, timed_out};
 
 pub(super) const MAX_STREAMS: usize = 64;
 const QUERY_LIMIT: usize = 4096;
 const FRAME_QUEUE: usize = 64;
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+const HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 pub(super) struct Mux {
     inner: Mutex<Inner>,
     send: mpsc::Sender<Frame>,
+    queries: Semaphore,
     cancel: CancellationToken,
 }
 
@@ -41,6 +50,7 @@ struct StreamState {
 struct Progress {
     opened: bool,
     peer_fin: bool,
+    last_activity: Instant,
     send_credit: usize,
     receive_credit: usize,
     received: VecDeque<u8>,
@@ -65,6 +75,7 @@ impl Mux {
                 streams: HashMap::new(),
             }),
             send,
+            queries: Semaphore::new(1),
             cancel,
         });
         let link = Arc::clone(&mux);
@@ -116,6 +127,7 @@ impl Mux {
     }
 
     pub async fn query(self: &Arc<Self>, target: &str) -> io::Result<Vec<u8>> {
+        let _permit = self.queries.acquire().await.map_err(|_| closed())?;
         let stream = self.open(Kind::Query, json!({ "target": target })).await?;
         stream
             .wait(|progress| {
@@ -126,27 +138,31 @@ impl Mux {
             .await
     }
 
-    pub async fn connect(self: &Arc<Self>, authority: &str) -> io::Result<Stream> {
-        let stream = self
-            .open(
-                Kind::Connect,
-                json!({ "target": "connect", "authority": authority }),
-            )
-            .await?;
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
+    pub async fn connect(
+        self: &Arc<Self>,
+        authority: &str,
+        deadline: Option<Instant>,
+    ) -> io::Result<Stream> {
+        let open_deadline = Instant::now() + OPEN_TIMEOUT;
+        let deadline = deadline.map_or(open_deadline, |deadline| deadline.min(open_deadline));
+        let open = self.open(
+            Kind::Connect,
+            json!({ "target": "connect", "authority": authority }),
+        );
+        let stream = timeout_at(deadline, open)
+            .await
+            .map_err(|_| timed_out("AOA CONNECT open timed out"))??;
+        match timeout_at(
+            deadline,
             stream.wait(|progress| progress.opened.then_some(())),
         )
-        .await;
-        match result {
+        .await
+        {
             Ok(Ok(())) => Ok(stream),
             Ok(Err(error)) => Err(error),
             Err(_) => {
                 stream.reset().await;
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "AOA CONNECT open timed out",
-                ))
+                Err(timed_out("AOA CONNECT open timed out"))
             }
         }
     }
@@ -171,6 +187,7 @@ impl Mux {
             progress: Mutex::new(Progress {
                 opened: false,
                 peer_fin: false,
+                last_activity: Instant::now(),
                 send_credit: 0,
                 receive_credit: if kind == Kind::Connect {
                     WINDOW
@@ -282,11 +299,12 @@ impl Stream {
         }
     }
 
-    async fn upload(&self, mut read: impl AsyncRead + Unpin) -> io::Result<()> {
+    async fn upload(&self, mut read: impl AsyncRead + Unpin, fin: &Notify) -> io::Result<()> {
         let mut chunk = [0; DATA_SIZE];
         loop {
             let len = read.read(&mut chunk).await?;
             if len == 0 {
+                fin.notify_one();
                 return self.control("stream-close", json!({})).await;
             }
             let mut sent = 0;
@@ -304,6 +322,7 @@ impl Stream {
                         data: chunk[sent..sent + count].to_vec(),
                     })
                     .await?;
+                self.state.progress.lock().unwrap().last_activity = Instant::now();
                 sent += count;
             }
         }
@@ -331,7 +350,11 @@ impl Stream {
                 return write.shutdown().await;
             }
             write.write_all(&chunk[..count]).await?;
-            self.state.progress.lock().unwrap().receive_credit += count;
+            {
+                let mut progress = self.state.progress.lock().unwrap();
+                progress.last_activity = Instant::now();
+                progress.receive_credit += count;
+            }
             self.control("stream-window", json!({ "credit": count }))
                 .await?;
         }
@@ -341,17 +364,56 @@ impl Stream {
         &self,
         read: impl AsyncRead + Unpin,
         write: impl AsyncWrite + Unpin,
+        deadline: Option<Instant>,
     ) -> io::Result<()> {
+        let local_fin = Notify::new();
+        self.state.progress.lock().unwrap().last_activity = Instant::now();
+        let transfer = async {
+            let mut both = pin!(async {
+                tokio::try_join!(self.upload(read, &local_fin), self.download(write)).map(|_| ())
+            });
+            let half_closed = async {
+                tokio::select! {
+                    () = local_fin.notified() => Ok(()),
+                    result = self.wait(|progress| progress.peer_fin.then_some(())) => result,
+                }
+            };
+            tokio::select! {
+                result = &mut both => result,
+                result = half_closed => {
+                    result?;
+                    timeout(HALF_CLOSE_TIMEOUT, both)
+                        .await
+                        .map_err(|_| timed_out("AOA stream half-close timed out"))?
+                }
+            }
+        };
+        let probe_deadline = async {
+            match deadline {
+                Some(deadline) => sleep_until(deadline).await,
+                None => pending().await,
+            }
+        };
         let result = tokio::select! {
             () = self.state.cancelled.cancelled() => Err(closed()),
-            result = async {
-                tokio::try_join!(self.upload(read), self.download(write)).map(|_| ())
-            } => result,
+            result = transfer => result,
+            () = self.idle() => Err(timed_out("AOA stream idle timed out")),
+            () = probe_deadline => Err(timed_out("AOA probe stream timed out")),
         };
         if result.is_err() && !self.state.cancelled.is_cancelled() {
             self.reset().await;
         }
         result
+    }
+
+    async fn idle(&self) {
+        loop {
+            let deadline = self.state.progress.lock().unwrap().last_activity + IDLE_TIMEOUT;
+            if Instant::now() >= deadline {
+                return;
+            }
+            sleep_until(deadline).await;
+        }
     }
 
     async fn control(&self, kind: &str, fields: serde_json::Value) -> io::Result<()> {
@@ -362,7 +424,14 @@ impl Stream {
 
     pub async fn reset(&self) {
         self.state.cancelled.cancel();
-        let _ = self.control("stream-error", json!({})).await;
+        // Keep the listener slot until the reset is queued ahead of any
+        // replacement open. If the wire is stuck, discard the session.
+        if timeout(DIAL_TIMEOUT, self.control("stream-error", json!({})))
+            .await
+            .is_err()
+        {
+            self.mux.cancel.cancel();
+        }
     }
 }
 

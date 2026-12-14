@@ -11,6 +11,7 @@ mod tests;
 use std::io;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use pdalink_core::{ProxyEndpoint, loopback_pac};
@@ -18,8 +19,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
-use tokio::time::{sleep, timeout};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::time::{Instant, interval_at, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -28,7 +29,18 @@ use self::wire::{CAPABILITY, Control, Frame, MAX_STREAM_ID, invalid};
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(5);
-const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(2);
+const QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_WAITING: usize = 32;
+const MAX_PROBES_WAITING: usize = 2;
+// Data, verification CONNECT, and health query share the Rust mux limit.
+const MAX_DATA_STREAMS: usize = MAX_STREAMS - 2;
+const MAX_HEADERS: usize = MAX_STREAMS + MAX_WAITING;
+const PROBE_HOST: &[u8] = b"Host: www.cloudflare.com:443\r\n";
+const PROBE_AGENT: &[u8] =
+    concat!("User-Agent: PdaLink/", env!("CARGO_PKG_VERSION"), "\r\n").as_bytes();
 const HEADER_LIMIT: usize = 16 * 1024;
 
 pub(crate) struct Session {
@@ -211,37 +223,126 @@ async fn query(mux: &Arc<Mux>, target: &str) -> io::Result<Vec<u8>> {
         .map_err(|_| timed_out("PdaLink AOA request timed out"))?
 }
 
+struct Admission {
+    headers: Arc<Semaphore>,
+    data: Lane,
+    probes: Lane,
+}
+
+impl Admission {
+    fn new() -> Self {
+        Self {
+            headers: Arc::new(Semaphore::new(MAX_HEADERS)),
+            data: Lane::new(MAX_DATA_STREAMS, MAX_WAITING),
+            probes: Lane::new(1, MAX_PROBES_WAITING),
+        }
+    }
+}
+
+struct Lane {
+    active: Semaphore,
+    waiting: Semaphore,
+    saturated: AtomicU64,
+    queued: AtomicU64,
+    full: AtomicU64,
+    expired: AtomicU64,
+}
+
+impl Lane {
+    fn new(active: usize, waiting: usize) -> Self {
+        Self {
+            active: Semaphore::new(active),
+            waiting: Semaphore::new(waiting),
+            saturated: AtomicU64::new(0),
+            queued: AtomicU64::new(0),
+            full: AtomicU64::new(0),
+            expired: AtomicU64::new(0),
+        }
+    }
+
+    async fn acquire(&self, deadline: Instant) -> Option<SemaphorePermit<'_>> {
+        if let Ok(permit) = self.active.try_acquire() {
+            return Some(permit);
+        }
+        self.saturated.fetch_add(1, Relaxed);
+        let Ok(_waiting) = self.waiting.try_acquire() else {
+            self.full.fetch_add(1, Relaxed);
+            return None;
+        };
+        self.queued.fetch_add(1, Relaxed);
+        match tokio::time::timeout_at(deadline, self.active.acquire()).await {
+            Ok(permit) => permit.ok(),
+            Err(_) => {
+                self.expired.fetch_add(1, Relaxed);
+                None
+            }
+        }
+    }
+
+    fn counts(&self) -> [u64; 4] {
+        [
+            self.saturated.load(Relaxed),
+            self.queued.load(Relaxed),
+            self.full.load(Relaxed),
+            self.expired.load(Relaxed),
+        ]
+    }
+}
+
 async fn serve(
     listener: TcpListener,
     endpoint: ProxyEndpoint,
     mux: Arc<Mux>,
     cancel: CancellationToken,
 ) {
-    let clients = Arc::new(Semaphore::new(MAX_STREAMS - 2));
+    let admission = Arc::new(Admission::new());
+    let mut header_rejected = 0;
+    let mut previous = ([0; 4], [0; 4], 0);
+    let mut summary = interval_at(Instant::now() + SUMMARY_INTERVAL, SUMMARY_INTERVAL);
+    summary.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let result = tokio::select! {
             () = cancel.cancelled() => return,
             result = listener.accept() => result,
+            _ = summary.tick() => {
+                let data = admission.data.counts();
+                let probes = admission.probes.counts();
+                let current = (data, probes, header_rejected);
+                if current != previous {
+                    eprintln!(
+                        "AOA listener {endpoint} totals (saturated, queued, queue_full, queue_timeout) data={data:?} probes={probes:?} header_rejected={header_rejected}"
+                    );
+                    previous = current;
+                }
+                continue;
+            }
         };
         let Ok((socket, _)) = result else {
             return;
         };
-        let Ok(permit) = Arc::clone(&clients).try_acquire_owned() else {
+        let Ok(header) = Arc::clone(&admission.headers).try_acquire_owned() else {
+            header_rejected += 1;
             continue;
         };
+        let admission = Arc::clone(&admission);
         let mux = Arc::clone(&mux);
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            let _permit = permit;
             tokio::select! {
                 () = cancel.cancelled() => {}
-                _ = connection(socket, endpoint, &mux) => {}
+                _ = connection(socket, endpoint, &mux, &admission, header) => {}
             }
         });
     }
 }
 
-async fn connection(socket: TcpStream, endpoint: ProxyEndpoint, mux: &Arc<Mux>) -> io::Result<()> {
+async fn connection(
+    socket: TcpStream,
+    endpoint: ProxyEndpoint,
+    mux: &Arc<Mux>,
+    admission: &Admission,
+    header: OwnedSemaphorePermit,
+) -> io::Result<()> {
     socket.set_nodelay(true)?;
     let (read, mut write) = socket.into_split();
     let mut read = BufReader::new(read);
@@ -251,23 +352,52 @@ async fn connection(socket: TcpStream, endpoint: ProxyEndpoint, mux: &Arc<Mux>) 
         Err(_) => return response(&mut write, "408 Request Timeout", "text/plain", b"").await,
     };
     match request {
-        Request::Connect(authority) => match mux.connect(&authority).await {
-            Ok(stream) => {
-                if let Err(error) = write
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await
-                {
-                    stream.reset().await;
-                    return Err(error);
+        Request::Connect(ref authority)
+        | Request::Probe(ref authority)
+        | Request::LegacyProbe(ref authority) => {
+            drop(header);
+            let now = Instant::now();
+            let queue_deadline = now + QUEUE_TIMEOUT;
+            let (permit, deadline) = match request {
+                Request::Probe(_) => (
+                    admission.probes.acquire(queue_deadline).await,
+                    Some(now + PROBE_TIMEOUT),
+                ),
+                Request::LegacyProbe(_) => {
+                    // The installed pre-User-Agent system probe has the same
+                    // request as a regular tunnel to this destination.
+                    if let Ok(permit) = admission.data.active.try_acquire() {
+                        (Some(permit), None)
+                    } else {
+                        (
+                            admission.probes.acquire(now + DIAL_TIMEOUT).await,
+                            Some(now + DIAL_TIMEOUT),
+                        )
+                    }
                 }
-                stream.relay(read, write).await
+                _ => (admission.data.acquire(queue_deadline).await, None),
+            };
+            let Some(_permit) = permit else {
+                return Ok(());
+            };
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Ok(());
             }
-            Err(_) => response(&mut write, "502 Bad Gateway", "text/plain", b"").await,
-        },
+            match mux.connect(authority, deadline).await {
+                Ok(stream) => {
+                    if let Err(error) = write
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                    {
+                        stream.reset().await;
+                        return Err(error);
+                    }
+                    stream.relay(read, write, deadline).await
+                }
+                Err(_) => response(&mut write, "502 Bad Gateway", "text/plain", b"").await,
+            }
+        }
         Request::Pac => {
-            if read_phone_pac(mux).await.is_err() {
-                return response(&mut write, "502 Bad Gateway", "text/plain", b"").await;
-            }
             let pac = loopback_pac(endpoint).ok_or_else(|| invalid("invalid AOA PAC endpoint"))?;
             response(
                 &mut write,
@@ -288,25 +418,11 @@ async fn connection(socket: TcpStream, endpoint: ProxyEndpoint, mux: &Arc<Mux>) 
     }
 }
 
-async fn read_phone_pac(mux: &Arc<Mux>) -> io::Result<()> {
-    let raw = query(mux, "proxy-pac").await?;
-    let raw = std::str::from_utf8(&raw).map_err(|_| invalid("invalid AOA PAC response"))?;
-    let port = raw
-        .trim()
-        .strip_prefix("function FindProxyForURL(url, host) { return \"PROXY 127.0.0.1:")
-        .and_then(|pac| pac.strip_suffix("; DIRECT\"; }"))
-        .and_then(|port| port.parse::<u16>().ok())
-        .filter(|port| *port != 0);
-    if port.is_some() {
-        Ok(())
-    } else {
-        Err(invalid("invalid AOA PAC response"))
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
     Connect(String),
+    Probe(String),
+    LegacyProbe(String),
     Pac,
     Health,
     Missing,
@@ -318,15 +434,32 @@ async fn request(read: &mut BufReader<impl AsyncRead + Unpin>) -> io::Result<Req
     let mut line = Vec::new();
     bounded.read_until(b'\n', &mut line).await?;
     let request = parse_request(&line)?;
+    let candidate = line == b"CONNECT www.cloudflare.com:443 HTTP/1.1\r\n";
+    let mut legacy_probe = candidate;
+    let mut probe = candidate;
+    let mut headers = 0;
     loop {
         line.clear();
         bounded.read_until(b'\n', &mut line).await?;
         if line == b"\r\n" {
-            return Ok(request);
+            return Ok(match request {
+                Request::Connect(authority) if probe && headers == 2 => Request::Probe(authority),
+                Request::Connect(authority) if legacy_probe && headers == 1 => {
+                    Request::LegacyProbe(authority)
+                }
+                request => request,
+            });
         }
         if !line.ends_with(b"\r\n") {
             return Err(invalid("invalid proxy request headers"));
         }
+        legacy_probe &= headers == 0 && line == PROBE_HOST;
+        probe &= match headers {
+            0 => line == PROBE_HOST,
+            1 => line == PROBE_AGENT,
+            _ => false,
+        };
+        headers += 1;
     }
 }
 
