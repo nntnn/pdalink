@@ -321,7 +321,7 @@ async fn resets_both_kinds_of_stranded_half_closed_streams() {
                 .stream_id,
             id
         );
-        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
         assert_eq!(
             relay.await.unwrap().unwrap_err().kind(),
             io::ErrorKind::TimedOut
@@ -350,7 +350,7 @@ async fn payload_activity_postpones_idle_reaping() {
     let (read, write) = tokio::io::split(proxy);
     let relay = tokio::spawn(async move { stream.relay(read, write, None).await });
 
-    tokio::time::advance(Duration::from_secs(14 * 60)).await;
+    tokio::time::advance(Duration::from_secs(59 * 60)).await;
     client.write_all(b"still active").await.unwrap();
     assert_eq!(read_data(&mut phone, id).await.unwrap(), b"still active");
     let activity = Instant::now();
@@ -361,7 +361,7 @@ async fn payload_activity_postpones_idle_reaping() {
             .stream_id,
         id
     );
-    assert_eq!(activity.elapsed(), Duration::from_secs(15 * 60));
+    assert_eq!(activity.elapsed(), Duration::from_secs(60 * 60));
     assert_eq!(
         relay.await.unwrap().unwrap_err().kind(),
         io::ErrorKind::TimedOut

@@ -19,8 +19,10 @@ pub(super) const MAX_STREAMS: usize = 64;
 const QUERY_LIMIT: usize = 4096;
 const FRAME_QUEUE: usize = 64;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
-const HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+// Allow protocols time to send a delayed response after a half-close.
+const HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
+// Keep long-lived connections such as SSH open while they are idle without input.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 pub(super) struct Mux {
     inner: Mutex<Inner>,
