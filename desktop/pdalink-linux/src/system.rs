@@ -361,6 +361,9 @@ async fn supervise(
             .aoa
             .then(|| AoaSession::capture(&state_file, link.proxy))
             .flatten();
+        if link.aoa && aoa.is_none() {
+            eprintln!("AOA TUN session identity unavailable; using strict health checks");
+        }
         let session = stop.child_token();
         match tokio::select! {
             biased;
@@ -594,7 +597,7 @@ async fn watch_link(
         };
         if since.is_some() && failed_since.is_none() {
             eprintln!("AOA TUN health grace started ({observed:?}, system probe OK: {probe_ok})");
-            next_probe = next_probe.min(now + AOA_PROBE_RETRY);
+            next_probe = now + AOA_PROBE_RETRY;
         } else if since.is_none() && failed_since.is_some() {
             eprintln!("AOA TUN health recovered during grace");
         }
