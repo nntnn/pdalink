@@ -5,6 +5,7 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.PendingIntent;
+import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -23,6 +24,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.text.InputFilter;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -94,6 +96,12 @@ public class MainActivity extends Activity {
     private ScrollView logScroller;
     private RadioGroup wifiBandGroup;
     private RadioGroup usbModeGroup;
+    private AdbUsbState adbUsbState = AdbUsbState.UNKNOWN;
+    private final BroadcastReceiver usbFunctions = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            updateUsbFunctions(intent);
+        }
+    };
     private RadioGroup wifiModeGroup;
     private View wifiBandContainer;
     private View pageOverview;
@@ -262,6 +270,13 @@ public class MainActivity extends Activity {
         } else {
             registerReceiver(productUsbPermissionReceiver, usbFilter);
         }
+        // Settings.Global.ADB_ENABLED is masked for third-party apps. Use the
+        // current USB function when Android publishes it, and allow unknown.
+        IntentFilter functions = new IntentFilter("android.hardware.usb.action.USB_STATE");
+        Intent snapshot = Build.VERSION.SDK_INT >= 33
+                ? registerReceiver(usbFunctions, functions, Context.RECEIVER_NOT_EXPORTED)
+                : registerReceiver(usbFunctions, functions);
+        updateUsbFunctions(snapshot);
         activityStarted = true;
         if (Build.VERSION.SDK_INT >= 33) {
             Shizuku.addBinderReceivedListener(shizukuReceived);
@@ -288,6 +303,7 @@ public class MainActivity extends Activity {
         passwordVisible = false;
         renderPassword(currentUiState);
         uiHandler.removeCallbacks(clientDurationTicker);
+        unregisterReceiver(usbFunctions);
         unregisterReceiver(productUsbPermissionReceiver);
         unregisterReceiver(statusReceiver);
         super.onStop();
@@ -518,9 +534,12 @@ public class MainActivity extends Activity {
     }
 
     private void configureSelectionControls() {
+        // Only a tap should launch Settings, never a state refresh or restored selection.
+        findViewById(R.id.usb_mode_development).setOnClickListener(v -> openDeveloperSettings());
         usbModeGroup.setOnCheckedChangeListener((group, checkedId) -> {
             if (!syncingSelections) {
                 usbSelectionDirty = true;
+                renderAdbGuide();
             }
         });
         wifiModeGroup.setOnCheckedChangeListener((group, checkedId) -> {
@@ -558,11 +577,11 @@ public class MainActivity extends Activity {
         stopWifiButton.setOnClickListener(v -> sendServiceAction(ProxyActions.ACTION_STOP_WIFI));
 
         findViewById(R.id.apply_usb_mode_button).setOnClickListener(v -> {
-            usbSelectionDirty = false;
             if (usbModeGroup.getCheckedRadioButtonId() == R.id.usb_mode_product) {
+                usbSelectionDirty = false;
                 startProductUsb();
             } else {
-                startUsb();
+                applyAdbUsb();
             }
             showPage(PAGE_OVERVIEW);
         });
@@ -1125,7 +1144,75 @@ public class MainActivity extends Activity {
         getWindow().getDecorView().setSystemUiVisibility(flags);
     }
 
+    private void updateUsbFunctions(Intent usb) {
+        adbUsbState = usb == null ? AdbUsbState.UNKNOWN : AdbUsbState.fromUsb(
+                usb.getBooleanExtra("connected", false),
+                usb.getBooleanExtra("configured", false),
+                usb.getBooleanExtra("adb", false));
+        renderAdbGuide();
+        renderUsbCard(currentUiState);
+    }
+
+    private void renderAdbGuide() {
+        boolean adbSelected = usbModeGroup.getCheckedRadioButtonId() == R.id.usb_mode_development;
+        TextView guide = findViewById(R.id.adb_guide);
+        guide.setVisibility(adbSelected ? View.VISIBLE : View.GONE);
+        guide.setText(adbUsbState == AdbUsbState.ACTIVE ? R.string.adb_active
+                : adbUsbState == AdbUsbState.INACTIVE ? R.string.adb_inactive : R.string.adb_unknown);
+    }
+
+    private void applyAdbUsb() {
+        if (adbUsbState == AdbUsbState.ACTIVE) {
+            confirmAdbSwitch();
+            return;
+        }
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.adb_settings_title)
+                .setMessage(adbUsbState == AdbUsbState.INACTIVE
+                        ? R.string.adb_inactive : R.string.adb_unknown)
+                .setPositiveButton(R.string.adb_open_settings, (d, which) -> openDeveloperSettings())
+                .setNegativeButton(android.R.string.cancel, null);
+        if (adbUsbState == AdbUsbState.UNKNOWN) {
+            dialog.setNeutralButton(R.string.adb_continue, (d, which) -> confirmAdbSwitch());
+        }
+        dialog.show();
+    }
+
+    private void confirmAdbSwitch() {
+        if (currentUiState.isProductUsb()) {
+            // The loopback listener is already available to adb alongside AOA.
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.adb_switch_title)
+                    .setMessage(R.string.adb_switch_warning)
+                    .setPositiveButton(R.string.adb_keep_aoa, (d, which) -> {
+                        usbSelectionDirty = false;
+                        syncConnectionSelections(currentUiState);
+                    })
+                    .setNegativeButton(R.string.adb_only, (d, which) -> startUsb())
+                    .show();
+            return;
+        }
+        startUsb();
+    }
+
+    private void openDeveloperSettings() {
+        try {
+            // One UI and AOSP Settings support this preference key. Other
+            // implementations can ignore the hint and open Developer options.
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+                    .putExtra(":settings:fragment_args_key", "enable_adb"));
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            Toast.makeText(this, R.string.adb_settings_help, Toast.LENGTH_LONG).show();
+            try {
+                startActivity(new Intent(Settings.ACTION_SETTINGS));
+            } catch (ActivityNotFoundException | SecurityException ignored) {
+                appendStatus(getString(R.string.adb_settings_help));
+            }
+        }
+    }
+
     private void startUsb() {
+        usbSelectionDirty = false;
         if (requestRuntimePermissions(ProxyActions.MODE_USB)) {
             startModeAfterPermission = ProxyActions.MODE_USB;
             appendStatus("Waiting for required permissions.");
@@ -1475,8 +1562,15 @@ public class MainActivity extends Activity {
         usbTargetView.setText(state.hasUsbTarget() ? state.usbTarget : getString(R.string.value_unavailable));
         setCopyButtonState(copyUsbTargetButton, state.hasUsbTarget());
 
-        productUsbStatusView.setVisibility(state.isProductUsb() ? View.VISIBLE : View.GONE);
-        if (state.isProductUsb()) {
+        productUsbStatusView.setVisibility(View.VISIBLE);
+        if (!state.isProductUsb()) {
+            productUsbStatusView.setText(adbUsbState == AdbUsbState.ACTIVE ? R.string.adb_active
+                    : adbUsbState == AdbUsbState.INACTIVE ? R.string.adb_inactive : R.string.adb_unknown);
+            if (adbUsbState == AdbUsbState.INACTIVE) {
+                usbStatusView.setText(R.string.adb_unavailable);
+                usbStatusView.setTextColor(getColor(R.color.warning));
+            }
+        } else {
             productUsbStatusView.setText(getString(
                     R.string.detail_product_usb, state.productUsbStatus));
         }
@@ -1774,6 +1868,7 @@ public class MainActivity extends Activity {
             usbModeGroup.check(state.isProductUsb()
                     ? R.id.usb_mode_product : R.id.usb_mode_development);
         }
+        renderAdbGuide();
         if (!wifiSelectionDirty) {
             if (state.isLocalHotspotActive()) {
                 wifiModeGroup.check(R.id.wifi_mode_local_hotspot);

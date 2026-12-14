@@ -63,7 +63,11 @@ enum Command {
         command: SystemCommand,
     },
     /// Serve client state on the session bus
-    Daemon,
+    Daemon {
+        /// USB policy for automatic and manual connections. Aoa never runs adb.
+        #[arg(long, value_enum, default_value_t = usb::Preference::Auto)]
+        usb_transport: usb::Preference,
+    },
     #[command(hide = true)]
     WpaOperation,
     #[command(hide = true)]
@@ -292,7 +296,7 @@ async fn dispatch(command: Command, paths: Paths, cancel: &CancellationToken) ->
         Command::System {
             command: SystemCommand::Status(output),
         } => print_json(&system::status().await?, output.json),
-        Command::Daemon => daemon::run(paths, cancel).await,
+        Command::Daemon { usb_transport } => daemon::run(paths, usb_transport, cancel).await,
         Command::WpaOperation => supplicant::authorized_operation().await,
         Command::NmOperation => network_manager::authorized_operation().await,
     }
@@ -433,4 +437,24 @@ async fn watch_signals(cancel: CancellationToken) {
         let _ = ctrl_c().await;
     }
     cancel.cancel();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_usb_policy() {
+        for (args, expected) in [
+            (vec![], usb::Preference::Auto),
+            (vec!["--usb-transport", "aoa"], usb::Preference::Aoa),
+            (vec!["--usb-transport", "adb"], usb::Preference::Adb),
+        ] {
+            let cli = Cli::try_parse_from(["pdalink", "daemon"].into_iter().chain(args)).unwrap();
+            assert!(
+                matches!(cli.command, Command::Daemon { usb_transport } if usb_transport == expected)
+            );
+        }
+        assert!(Cli::try_parse_from(["pdalink", "daemon", "--usb-transport", "unknown"]).is_err());
+    }
 }

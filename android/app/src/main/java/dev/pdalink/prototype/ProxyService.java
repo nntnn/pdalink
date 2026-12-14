@@ -182,11 +182,22 @@ public class ProxyService extends Service {
     private int productUsbGeneration;
     private int productUsbReopenAttempts;
     private final Runnable productUsbReopen = this::startProductUsbBridge;
-    private final BroadcastReceiver productUsbDetachReceiver = new BroadcastReceiver() {
+    private final BroadcastReceiver productUsbReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            if (!productUsbEnabled) return;
+            if (Intent.ACTION_USER_PRESENT.equals(intent.getAction())) {
+                // Android may defer accessory delivery until the phone is unlocked.
+                if (productUsbBridge == null && ProductUsbBridge.accessory(
+                        (UsbManager) getSystemService(Context.USB_SERVICE)) != null) {
+                    productUsbReopenAttempts = 0;
+                    startProductUsbBridge();
+                }
+                return;
+            }
             UsbAccessory accessory = intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY);
-            if (productUsbEnabled && ProductUsbBridge.matches(accessory)) {
+            if (ProductUsbBridge.matches(accessory)) {
+                productUsbReopenAttempts = 0;
                 closeProductUsbBridge(true);
                 status("Product USB accessory detached");
                 scheduleProductUsbReopen();
@@ -260,7 +271,7 @@ public class ProxyService extends Service {
             currentMode = savedMode;
         }
         productUsbEnabled = usbProxyEnabled && currentMode == Mode.PRODUCT_USB;
-        registerProductUsbDetachReceiver();
+        registerProductUsbReceiver();
         localHotspotEnabled = false;
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .edit()
@@ -528,7 +539,7 @@ public class ProxyService extends Service {
         wireGuardOffHint = "";
         closeWifiProxyServer();
         closeUsbProxyServer();
-        unregisterReceiver(productUsbDetachReceiver);
+        unregisterReceiver(productUsbReceiver);
         closeProductUsbBridge(false);
         productUsbStatus = "not active";
         if (networkSelector != null) {
@@ -1809,12 +1820,13 @@ public class ProxyService extends Service {
     }
 
     @android.annotation.SuppressLint("UnspecifiedRegisterReceiverFlag")
-    private void registerProductUsbDetachReceiver() {
+    private void registerProductUsbReceiver() {
         IntentFilter filter = new IntentFilter(UsbManager.ACTION_USB_ACCESSORY_DETACHED);
+        filter.addAction(Intent.ACTION_USER_PRESENT);
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(productUsbDetachReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            registerReceiver(productUsbReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
-            registerReceiver(productUsbDetachReceiver, filter);
+            registerReceiver(productUsbReceiver, filter);
         }
     }
 
@@ -1852,10 +1864,12 @@ public class ProxyService extends Service {
                 break;
         }
         closeProductUsbBridge(false);
-        status("Product USB " + productUsbStatus);
-        if (result == ProductUsbBridge.StartResult.OPEN_FAILED) {
-            scheduleProductUsbReopen();
+        if (productUsbReopenAttempts == 0 || productUsbReopenAttempts == PRODUCT_USB_REOPEN_LIMIT) {
+            status("Product USB " + productUsbStatus);
         }
+        // Re-enumeration and Android permission delivery can both outlast
+        // the first retry. Never request permission from the background.
+        scheduleProductUsbReopen();
     }
 
     private void productUsbBridgeStatus(int generation, String line) {
@@ -1881,8 +1895,9 @@ public class ProxyService extends Service {
 
     private void scheduleProductUsbReopen() {
         if (productUsbEnabled && productUsbReopenAttempts < PRODUCT_USB_REOPEN_LIMIT) {
+            long delay = PRODUCT_USB_REOPEN_DELAY_MS << productUsbReopenAttempts;
             productUsbReopenAttempts++;
-            mainHandler.postDelayed(productUsbReopen, PRODUCT_USB_REOPEN_DELAY_MS);
+            mainHandler.postDelayed(productUsbReopen, delay);
         }
     }
 

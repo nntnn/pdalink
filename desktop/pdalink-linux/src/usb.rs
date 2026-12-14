@@ -298,6 +298,7 @@ pub async fn run(paths: &Paths, preference: Preference, cancel: &CancellationTok
 
 pub async fn watch(
     paths: &Paths,
+    preference: Preference,
     cancel: &CancellationToken,
     requested: impl Fn() -> Result<bool>,
 ) -> Result<()> {
@@ -315,7 +316,7 @@ pub async fn watch(
                 }
             }
         };
-        let run = run(paths, Preference::Auto, &child);
+        let run = run(paths, preference, &child);
         tokio::pin!(run);
         let result = tokio::select! {
             result = &mut run => result,

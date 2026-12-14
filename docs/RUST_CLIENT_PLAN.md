@@ -78,3 +78,32 @@ The Rust client drops password-bearing argv including `--password` and `--uri`, 
 2. Phase B builds separate release artifacts and installs the Rust binary and Windows tray side by side under separate names or paths, with private state and explicit start. Retain Python and PowerShell launchers, profiles, and snapshots. Use isolation or one owner at a time when using the standard D-Bus name or managing proxy/routes.
 3. Verify live parity with approved devices, covering `fix/wireless-test1`, range, clientless operation, Linux association and recovery, and installation/run/rollback on Windows x570. Compare against the existing [device acceptance checks](CLIENT_DEVICE_TESTS.md), and test existing config and saved-profile migration.
 4. Switch default launchers/services only after user approval. Stop and restore the existing owner first, preserve a rollback copy of config/state, then start the Rust owner. To roll back, stop Rust and restore its owned settings before restarting the legacy client.
+
+## Linux USB without ADB (Android Open Accessory)
+
+The Rust daemon accepts `--usb-transport aoa`, `adb`, or `auto`. The default
+`auto` tries authorized ADB first. Use `aoa` for a persistent USB path that
+never invokes adb, including after reconnects and manual D-Bus ConnectUsb
+requests. This option selects the USB method. It leaves Wi-Fi policy alone.
+
+1. Install USB access with `sudo bash tools/install_linux_udev.sh`. Connect one
+   Samsung phone with a data cable. Switching into accessory mode resets USB
+   and can briefly interrupt other USB sessions.
+2. Run `pdalink daemon --usb-transport aoa` in place of the existing daemon
+   command, keeping its environment and any group wrapper. Enable auto-connect
+   or request ConnectUsb. For a foreground check with the daemon stopped, use
+   `pdalink usb run --transport aoa` with the same state directory.
+3. Unlock the phone and select PdaLink if prompted. Confirm the host name and
+   fingerprint in the Product USB prompt before trusting it. Android USB
+   debugging and Android USB tethering are both optional. AOA uses USB
+   interface 0 on 18d1:2d00 or 18d1:2d01. The latter can also expose a
+   separate debugging interface.
+4. With the same PDALINK_STATE_HOME, check `pdalink status` for transport
+   `aoa`, mode `proxy-ready`, and `forward_owned: false`. Test the proxy with
+   `pdalink proxy test`. If the system TUN is enabled, check the route with
+   `ip route get 1.1.1.1` and run
+   `curl -4 --noproxy '*' --max-time 15 https://example.com/`.
+   The tunnel uses IPv4, virtual DNS and HTTP CONNECT for TCP. Arbitrary
+   UDP and ICMP are outside this transport.
+5. To restore the previous automatic selection, remove the flag and restart
+   the daemon. Reconnect the cable to leave accessory mode if necessary.

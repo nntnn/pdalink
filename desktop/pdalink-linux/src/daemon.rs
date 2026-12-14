@@ -139,7 +139,11 @@ fn action_failed(error: Error) -> fdo::Error {
     fdo::Error::Failed(error.to_string())
 }
 
-pub async fn run(paths: Paths, cancel: &CancellationToken) -> Result<()> {
+pub async fn run(
+    paths: Paths,
+    usb_transport: usb::Preference,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let actions = Arc::new(Mutex::new(()));
     let wake = Arc::new(Notify::new());
     let usb_requested = Arc::new(AtomicBool::new(false));
@@ -178,7 +182,7 @@ pub async fn run(paths: Paths, cancel: &CancellationToken) -> Result<()> {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let control = cancel.child_token();
     let worker = auto::supervise(&paths, &control, &wake);
-    let usb = usb::watch(&paths, &control, || {
+    let usb = usb::watch(&paths, usb_transport, &control, || {
         Ok(usb_requested.load(Ordering::Relaxed) || auto::enabled(&paths)?)
     });
     let workers = async {

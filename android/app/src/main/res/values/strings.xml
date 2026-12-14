@@ -23,8 +23,8 @@
     <string name="configure">Configure</string>
 
     <string name="usb_title">USB</string>
-    <string name="usb_development">Development USB</string>
-    <string name="usb_product">Product USB</string>
+    <string name="usb_development">ADB USB (debugging required)</string>
+    <string name="usb_product">Product USB (AOA)</string>
     <string name="usb_target_label">Proxy target</string>
 
     <string name="wifi_title">Wi-Fi</string>
@@ -113,7 +113,7 @@
     <string name="connections_title">Connection setup</string>
     <string name="connections_description">Choose one USB mode and optionally add one Wi-Fi transport.</string>
     <string name="usb_mode_title">Base USB mode</string>
-    <string name="usb_mode_description">Development USB uses the loopback proxy. Product USB uses an attached accessory and host trust.</string>
+    <string name="usb_mode_description">Product USB shares internet without USB debugging. Choose ADB USB for adb forwarding.</string>
     <string name="apply_usb_mode">Apply USB mode</string>
     <string name="wifi_mode_title">Additional Wi-Fi</string>
     <string name="wifi_mode_description">Local Hotspot and Wi-Fi Direct are mutually exclusive. Switching disconnects current Wi-Fi clients.</string>

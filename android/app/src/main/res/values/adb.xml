@@ -1,0 +1,14 @@
+<resources>
+    <string name="adb_active">ADB is available over USB. Approve the computer on this phone if prompted.</string>
+    <string name="adb_inactive">ADB is not active on this cable. Turn on USB debugging in Developer options, then return and apply the mode. Product USB works without debugging.</string>
+    <string name="adb_unknown">Cannot verify ADB. Connect a USB data cable and check USB debugging in Developer options.</string>
+    <string name="adb_unavailable">ADB inactive</string>
+    <string name="adb_settings_title">Check USB debugging</string>
+    <string name="adb_open_settings">Developer options</string>
+    <string name="adb_settings_help">Open Settings → Developer options → USB debugging. If hidden, tap Build number seven times in About phone → Software information.</string>
+    <string name="adb_continue">Continue</string>
+    <string name="adb_switch_title">Keep Product USB connected?</string>
+    <string name="adb_switch_warning">ADB can use the same proxy while Product USB is running. Switching to ADB only disconnects the accessory tunnel and may interrupt internet and SSH on the computer.</string>
+    <string name="adb_keep_aoa">Keep Product USB</string>
+    <string name="adb_only">ADB only</string>
+</resources>

@@ -702,6 +702,15 @@
                             android:textColor="@color/text_primary" />
                     </RadioGroup>
 
+                    <TextView
+                        android:id="@+id/adb_guide"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="@dimen/space_4"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="14sp"
+                        android:visibility="gone" />
+
                     <Button
                         android:id="@+id/apply_usb_mode_button"
                         android:layout_width="match_parent"
