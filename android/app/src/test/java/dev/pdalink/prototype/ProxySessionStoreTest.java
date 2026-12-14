@@ -3,6 +3,7 @@ package dev.pdalink.prototype;
 import org.junit.Test;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -80,5 +81,36 @@ public class ProxySessionStoreTest {
         store.finish(handle, 200L);
 
         assertTrue(store.snapshot().isEmpty());
+    }
+
+    @Test
+    public void directUsbSessionsUseTheUsbListenerCountersAndHistory() {
+        AtomicInteger changes = new AtomicInteger();
+        try (HttpProxyServer proxy = new HttpProxyServer(null, "127.0.0.1", new int[0],
+                target -> { throw new AssertionError("Accounting must not open a proxy socket"); },
+                line -> {})) {
+            ProductUsbNio.Accounting.Session session = proxy.observeDirectConnect(
+                    new ConnectTarget("2001:db8::1", 443), changes::incrementAndGet);
+            session.record(true, 120);
+            session.record(false, 350);
+
+            assertEquals(1, proxy.getClientCount());
+            assertTrue(proxy.getSessionSnapshots().get(0).isActive());
+            assertEquals(120L, proxy.getUpstreamBytes());
+            assertEquals(350L, proxy.getDownstreamBytes());
+            assertEquals(1, changes.get());
+
+            session.finish();
+
+            assertEquals(0, proxy.getClientCount());
+            ProxySessionSnapshot snapshot = proxy.getSessionSnapshots().get(0);
+            assertFalse(snapshot.isActive());
+            assertEquals("USB", snapshot.transport);
+            assertEquals("127.0.0.1", snapshot.clientAddress);
+            assertEquals("CONNECT", snapshot.method);
+            assertEquals("[2001:db8::1]:443", snapshot.destination);
+            assertEquals(470L, snapshot.totalBytes());
+            assertEquals(2, changes.get());
+        }
     }
 }

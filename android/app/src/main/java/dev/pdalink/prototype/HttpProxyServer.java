@@ -61,7 +61,7 @@ final class HttpProxyServer implements Closeable {
     enum StartResult { LISTENING, ADDRESS_NOT_ASSIGNED, FAILED }
 
     interface SocketFactory {
-        Socket open(TargetHost host) throws IOException;
+        Socket open(ConnectTarget host) throws IOException;
     }
 
     interface StatusSink {
@@ -72,15 +72,6 @@ final class HttpProxyServer implements Closeable {
         void sessionsChanged();
     }
 
-    static final class TargetHost {
-        final String host;
-        final int port;
-
-        TargetHost(String host, int port) {
-            this.host = host;
-            this.port = port;
-        }
-    }
 
     private final Context context;
     private final int[] candidatePorts;
@@ -218,6 +209,28 @@ final class HttpProxyServer implements Closeable {
         return sessionStore.snapshot();
     }
 
+    // The USB mux shares this listener's accounting without opening a loopback socket.
+    ProductUsbNio.Accounting.Session observeDirectConnect(ConnectTarget target, Runnable changed) {
+        ProxySessionStore.SessionHandle session = sessionStore.begin(
+                transport, bindAddress, System.currentTimeMillis());
+        String destination = hostHeader(target.host, target.port);
+        sessionStore.updateRequest(session, "CONNECT", destination);
+        lastRequest = "CONNECT " + destination;
+        activeClients.incrementAndGet();
+        changed.run();
+        return new ProductUsbNio.Accounting.Session() {
+            @Override public void record(boolean upstream, int count) {
+                recordTraffic(session, upstream, count);
+            }
+
+            @Override public void finish() {
+                activeClients.decrementAndGet();
+                sessionStore.finish(session, System.currentTimeMillis());
+                changed.run();
+            }
+        };
+    }
+
     private void acceptLoop() {
         try {
             while (running) {
@@ -275,7 +288,7 @@ final class HttpProxyServer implements Closeable {
         }
     }
 
-    private Socket openRemote(TargetHost target, OutputStream clientOutput) throws IOException {
+    private Socket openRemote(ConnectTarget target, OutputStream clientOutput) throws IOException {
         try {
             return socketFactory.open(target);
         } catch (DestinationPolicy.BlockedDestinationException ex) {
@@ -390,9 +403,9 @@ final class HttpProxyServer implements Closeable {
             InputStream clientInput,
             OutputStream clientOutput,
             ProxySessionStore.SessionHandle session) throws IOException {
-        TargetHost target;
+        ConnectTarget target;
         try {
-            target = parseConnectTarget(request.target);
+            target = ConnectTarget.parse(request.target);
         } catch (IOException ex) {
             writeResponse(clientOutput, 400, "Bad Request", ex.getMessage() + "\n");
             return;
@@ -477,7 +490,7 @@ final class HttpProxyServer implements Closeable {
         }
 
         status(request.method + " http://" + host + ":" + remotePort + path);
-        Socket opened = openRemote(new TargetHost(host, remotePort), clientOutput);
+        Socket opened = openRemote(new ConnectTarget(host, remotePort), clientOutput);
         if (opened == null) {
             return;
         }
@@ -574,7 +587,7 @@ final class HttpProxyServer implements Closeable {
     private String requestDestination(Request request) {
         if ("CONNECT".equalsIgnoreCase(request.method)) {
             try {
-                TargetHost target = parseConnectTarget(request.target);
+                ConnectTarget target = ConnectTarget.parse(request.target);
                 return hostHeader(target.host, target.port);
             } catch (IOException ignored) {
                 return "";
@@ -691,51 +704,6 @@ final class HttpProxyServer implements Closeable {
             }
         }
         return null;
-    }
-
-    private TargetHost parseConnectTarget(String value) throws IOException {
-        if (value == null || value.isEmpty()) {
-            throw new IOException("Missing CONNECT target");
-        }
-        if (value.startsWith("[")) {
-            int end = value.indexOf(']');
-            if (end < 0) {
-                throw new IOException("Malformed IPv6 CONNECT target");
-            }
-            String host = value.substring(1, end);
-            int port = 443;
-            if (end + 1 < value.length()) {
-                if (value.charAt(end + 1) != ':') {
-                    throw new IOException("Malformed CONNECT target");
-                }
-                port = parsePort(value.substring(end + 2));
-            }
-            if (host.isEmpty()) {
-                throw new IOException("Missing CONNECT host");
-            }
-            return new TargetHost(host, port);
-        }
-
-        int idx = value.lastIndexOf(':');
-        if (idx < 0) {
-            return new TargetHost(value, 443);
-        }
-        if (idx == 0) {
-            throw new IOException("Missing CONNECT host");
-        }
-        return new TargetHost(value.substring(0, idx), parsePort(value.substring(idx + 1)));
-    }
-
-    private int parsePort(String value) throws IOException {
-        try {
-            int parsed = Integer.parseInt(value);
-            if (parsed <= 0 || parsed > 65535) {
-                throw new NumberFormatException("out of range");
-            }
-            return parsed;
-        } catch (NumberFormatException ex) {
-            throw new IOException("Invalid CONNECT port");
-        }
     }
 
     private String hostHeader(String host, int port) {

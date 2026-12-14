@@ -5,6 +5,7 @@ import android.hardware.usb.UsbAccessory;
 import android.hardware.usb.UsbManager;
 import android.os.ParcelFileDescriptor;
 import android.util.Base64;
+import android.util.Log;
 
 import java.io.Closeable;
 import java.io.FileInputStream;
@@ -12,6 +13,9 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 
 final class ProductUsbBridge implements Closeable {
+    private static final String TAG = "PdaLinkProductUsb";
+    private static final boolean DIRECT_USB_NIO = true;
+
     enum StartResult { CONNECTED, NOT_CONNECTED, PERMISSION_REQUIRED, OPEN_FAILED }
 
     interface StatusSink {
@@ -20,14 +24,19 @@ final class ProductUsbBridge implements Closeable {
 
     private final Context context;
     private final int localProxyPort;
+    private final NetworkSelector networkSelector;
+    private final ProductUsbNio.Accounting accounting;
     private final StatusSink statusSink;
     private final Runnable ended;
     private ProductUsbMux mux;
     private volatile boolean stopped;
 
-    ProductUsbBridge(Context context, int localProxyPort, StatusSink statusSink, Runnable ended) {
+    ProductUsbBridge(Context context, int localProxyPort, NetworkSelector networkSelector,
+            ProductUsbNio.Accounting accounting, StatusSink statusSink, Runnable ended) {
         this.context = context;
         this.localProxyPort = localProxyPort;
+        this.networkSelector = networkSelector;
+        this.accounting = accounting;
         this.statusSink = statusSink;
         this.ended = ended;
     }
@@ -91,8 +100,17 @@ final class ProductUsbBridge implements Closeable {
                         statusSink.status("Product USB host approval required: " + fingerprint
                                 + " host " + hostName);
                     }
+
+                    @Override
+                    public void negotiated(int version, int maxStreams, int windowBytes) {
+                        Log.i(TAG, "CONNECT mux v" + version + ": max_streams=" + maxStreams
+                                + " window=" + (windowBytes / 1024) + " KiB");
+                    }
                 },
-                bytes -> Base64.encodeToString(bytes, Base64.NO_WRAP));
+                bytes -> Base64.encodeToString(bytes, Base64.NO_WRAP),
+                DIRECT_USB_NIO ? networkSelector::usbEgress : null,
+                System::nanoTime,
+                accounting);
         Thread reader = new Thread(this::read, "PdaLinkProductUsbBridge");
         reader.setDaemon(true);
         reader.start();

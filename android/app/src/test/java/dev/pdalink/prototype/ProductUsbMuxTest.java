@@ -8,10 +8,13 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
+import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.concurrent.CountDownLatch;
@@ -209,21 +212,21 @@ public class ProductUsbMuxTest {
         }
     }
 
-    // Optional desktop interoperability fixture. The production Android mux
-    // speaks over a TCP byte pipe, then opens a separate loopback CONNECT socket.
+    // Optional desktop interoperability fixture. Rust supplies the direct
+    // upstream ports when exercising NIO over a TCP byte pipe.
     public static void main(String[] args) throws Exception {
         InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        if (args.length == 3) {
+            serveNioPeer(loopback, Integer.parseInt(args[0]),
+                    Integer.parseInt(args[1]), Integer.parseInt(args[2]));
+            return;
+        }
         ExecutorService threads = Executors.newCachedThreadPool();
         try (ServerSocket proxy = new ServerSocket(0, 64, loopback);
                 Socket wire = new Socket(loopback, Integer.parseInt(args[0]));
                 ProductUsbMux mux = new ProductUsbMux(wire.getInputStream(), wire.getOutputStream(),
-                        wire, proxy.getLocalPort(), new ProductUsbMux.HostTrust() {
-                            @Override public boolean isTrusted(String identity) {
-                                return (CAPABILITY + "." + FINGERPRINT).equals(identity);
-                            }
-
-                            @Override public void requestApproval(String identity, String hostName) {}
-                        }, data -> Base64.getEncoder().encodeToString(data))) {
+                        wire, proxy.getLocalPort(), fixtureTrust(),
+                        data -> Base64.getEncoder().encodeToString(data))) {
             wire.setTcpNoDelay(true);
             threads.execute(() -> serveProxy(proxy, threads, (target, socket) -> {
                 if ("reset.test:443".equals(target)) {
@@ -250,6 +253,52 @@ public class ProductUsbMuxTest {
         } finally {
             threads.shutdownNow();
         }
+    }
+
+    private static void serveNioPeer(InetAddress loopback, int wirePort, int echoPort, int resetPort)
+            throws Exception {
+        InetAddress echo = InetAddress.getByAddress(new byte[] {(byte) 192, 0, 2, 1});
+        InetAddress reset = InetAddress.getByAddress(new byte[] {(byte) 192, 0, 2, 2});
+        ProductUsbNio.Egress egress = new ProductUsbNio.Egress() {
+            @Override public InetAddress[] resolve(String host, boolean fallback) throws IOException {
+                switch (host) {
+                    case "echo.test": return new InetAddress[] {echo};
+                    case "reset.test": return new InetAddress[] {reset};
+                    default: throw new UnknownHostException(host);
+                }
+            }
+
+            @Override public void bind(SocketChannel socket, boolean fallback) {}
+
+            @Override public boolean hasPreferredNetwork() {
+                return false;
+            }
+
+            @Override public InetSocketAddress endpoint(InetAddress address, int port) {
+                return new InetSocketAddress(loopback, address.equals(echo) ? echoPort : resetPort);
+            }
+        };
+        try (Socket wire = new Socket(loopback, wirePort);
+                ProductUsbMux mux = new ProductUsbMux(wire.getInputStream(), wire.getOutputStream(),
+                        wire, 8000, fixtureTrust(),
+                        data -> Base64.getEncoder().encodeToString(data), egress)) {
+            wire.setTcpNoDelay(true);
+            try {
+                mux.serve();
+            } catch (java.io.EOFException ignored) {
+                // The host closed the byte pipe after exercising the mux.
+            }
+        }
+    }
+
+    private static ProductUsbMux.HostTrust fixtureTrust() {
+        return new ProductUsbMux.HostTrust() {
+            @Override public boolean isTrusted(String identity) {
+                return (CAPABILITY + "." + FINGERPRINT).equals(identity);
+            }
+
+            @Override public void requestApproval(String identity, String hostName) {}
+        };
     }
 
     private static void serveProxy(ServerSocket proxy, ExecutorService threads, ProxyHandler handler) {

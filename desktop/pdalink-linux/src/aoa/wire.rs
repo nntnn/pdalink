@@ -6,11 +6,47 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub(super) const TRANSFER_SIZE: usize = 16 * 1024;
 pub(super) const DATA_SIZE: usize = 8 * 1024;
-pub(super) const WINDOW: usize = 256 * 1024;
 pub(super) const CAPABILITY: &str = "connect-mux-v1";
 const DATA_HEADER: usize = 5;
 const MAX_BODY: usize = TRANSFER_SIZE - 4;
 pub(super) const MAX_STREAM_ID: u32 = i32::MAX as u32;
+// Verification CONNECT and health each have a reserved slot.
+pub(super) const RESERVED_STREAMS: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MuxLimits {
+    pub version: u64,
+    pub max_streams: usize,
+    pub window: usize,
+}
+
+impl MuxLimits {
+    pub const LEGACY: Self = Self {
+        version: 1,
+        max_streams: 64,
+        window: 256 * 1024,
+    };
+    pub const CURRENT: Self = Self {
+        version: 2,
+        max_streams: 256,
+        // This bounds one direction's in-flight payload to 32 MiB at capacity.
+        window: 128 * 1024,
+    };
+
+    pub fn from_peer(fields: &Value) -> Self {
+        let Some(max_streams) = fields["max_streams"].as_u64() else {
+            return Self::LEGACY;
+        };
+        let valid_max = (RESERVED_STREAMS as u64 + 1..=i32::MAX as u64).contains(&max_streams);
+        if fields["mux_version"].as_u64() != Some(Self::CURRENT.version) || !valid_max {
+            return Self::LEGACY;
+        }
+        Self {
+            max_streams: Self::CURRENT.max_streams.min(max_streams as usize),
+            ..Self::CURRENT
+        }
+    }
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Control {

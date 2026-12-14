@@ -1,9 +1,14 @@
 package dev.pdalink.prototype;
 
+import java.io.IOException;
+import java.net.ConnectException;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
+import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * PdaLink relays internet traffic only. Destinations on local or private
@@ -18,6 +23,34 @@ final class DestinationPolicy {
         BlockedDestinationException(String host) {
             super("Destination " + host + " is on a local network; PdaLink relays internet traffic only");
         }
+    }
+
+    static void checkLiteral(String host) throws BlockedDestinationException {
+        if (isLocalOnlyLiteral(host)) {
+            throw new BlockedDestinationException(host);
+        }
+    }
+
+    static List<InetAddress> publicAddresses(String host, InetAddress[] resolved) throws IOException {
+        List<InetAddress> addresses = new ArrayList<>(resolved.length);
+        for (InetAddress address : resolved) {
+            if (!isLocalOnly(address)) {
+                addresses.add(address);
+            }
+        }
+        if (addresses.isEmpty()) {
+            if (resolved.length > 0) {
+                throw new BlockedDestinationException(host);
+            }
+            throw new UnknownHostException(host);
+        }
+        return addresses;
+    }
+
+    static boolean shouldRetryOnDefaultNetwork(IOException ex) {
+        return !(ex instanceof BlockedDestinationException
+                || ex instanceof SocketTimeoutException
+                || ex instanceof ConnectException);
     }
 
     /** Checks an IP literal without performing a DNS lookup. Hostnames return false. */

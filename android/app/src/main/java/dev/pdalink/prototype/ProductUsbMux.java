@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
@@ -30,6 +31,8 @@ final class ProductUsbMux implements Closeable {
     interface HostTrust {
         boolean isTrusted(String fingerprint);
         void requestApproval(String fingerprint, String hostName);
+
+        default void negotiated(int version, int maxStreams, int windowBytes) {}
     }
 
     interface PayloadEncoder {
@@ -37,13 +40,31 @@ final class ProductUsbMux implements Closeable {
     }
 
     static final String CAPABILITY = "connect-mux-v1";
+    static final int MAX_STREAMS = 256;
+    static final int MUX_VERSION = 2;
+    static final int V2_CREDIT = 128 * 1024;
     static final int CREDIT = 256 * 1024;
-    private static final int MAX_STREAMS = 64;
+    private static final int LEGACY_MAX_STREAMS = 64;
+    private static final int WRITE_QUEUE_TIMEOUT_SECS = 3;
     private static final int CONNECT_TIMEOUT_MS = 10_000;
     private static final int CONNECT_HEADER_LIMIT = 8192;
     private static final Pattern HOST_ID = Pattern.compile("[A-Za-z0-9.:_-]{1,128}");
     private static final Pattern AUTHORITY = Pattern.compile(
             "(?:[A-Za-z0-9_.-]{1,253}|\\[[0-9A-Fa-f:.]{1,45}\\]):[0-9]{1,5}");
+
+    interface EgressFactory {
+        ProductUsbNio.Egress snapshot();
+    }
+
+    private static final class Outgoing {
+        final byte[] bytes;
+        final int generation;
+
+        Outgoing(byte[] bytes, int generation) {
+            this.bytes = bytes;
+            this.generation = generation;
+        }
+    }
 
     private final DataInputStream input;
     private final OutputStream output;
@@ -51,11 +72,17 @@ final class ProductUsbMux implements Closeable {
     private final int proxyPort;
     private final HostTrust trust;
     private final PayloadEncoder encodePayload;
+    private final EgressFactory egress;
+    private final ProductUsbNio.Clock clock;
+    private final ProductUsbNio.Accounting accounting;
+    private final ArrayBlockingQueue<Outgoing> outgoing;
+    private volatile ProductUsbNio nio;
+    private volatile Thread writer;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final Object writeLock = new Object();
     private final Map<Integer, Tunnel> streams = new HashMap<>();
     private final ExecutorService workers = new ThreadPoolExecutor(
-            0, 2 * MAX_STREAMS, 15, TimeUnit.SECONDS, new SynchronousQueue<>(), task -> {
+            0, 2 * LEGACY_MAX_STREAMS, 15, TimeUnit.SECONDS, new SynchronousQueue<>(), task -> {
                 Thread worker = new Thread(task, "PdaLinkProductUsbStream");
                 worker.setDaemon(true);
                 return worker;
@@ -64,6 +91,8 @@ final class ProductUsbMux implements Closeable {
     private boolean muxApproved;
     private boolean legacyApproved;
     private int lastStreamId;
+    private int streamLimit = LEGACY_MAX_STREAMS;
+    private int window = CREDIT;
 
     ProductUsbMux(
             InputStream input,
@@ -72,25 +101,62 @@ final class ProductUsbMux implements Closeable {
             int proxyPort,
             HostTrust trust,
             PayloadEncoder encodePayload) {
+        this(input, output, link, proxyPort, trust, encodePayload, null, System::nanoTime);
+    }
+
+    ProductUsbMux(
+            InputStream input, OutputStream output, Closeable link, int proxyPort,
+            HostTrust trust, PayloadEncoder encodePayload, ProductUsbNio.Egress egress) {
+        this(input, output, link, proxyPort, trust, encodePayload, () -> egress, System::nanoTime);
+    }
+
+    ProductUsbMux(
+            InputStream input, OutputStream output, Closeable link, int proxyPort,
+            HostTrust trust, PayloadEncoder encodePayload, EgressFactory egress, ProductUsbNio.Clock clock) {
+        this(input, output, link, proxyPort, trust, encodePayload, egress, clock, ProductUsbNio.Accounting.NONE);
+    }
+
+    ProductUsbMux(
+            InputStream input, OutputStream output, Closeable link, int proxyPort,
+            HostTrust trust, PayloadEncoder encodePayload, EgressFactory egress, ProductUsbNio.Clock clock,
+            ProductUsbNio.Accounting accounting) {
         this.input = ProductUsbFrames.bufferedSource(input);
         this.output = output;
         this.link = link;
         this.proxyPort = proxyPort;
         this.trust = trust;
         this.encodePayload = encodePayload;
+        this.egress = egress;
+        this.clock = clock;
+        this.accounting = accounting;
+        outgoing = egress == null ? null : new ArrayBlockingQueue<>(MAX_STREAMS);
     }
 
     void serve() throws IOException {
         try {
+            if (egress != null) {
+                nio = new ProductUsbNio(clock, this::dispatch, this::queueNioFrame, this::close, accounting);
+                nio.start();
+                writer = ProductUsbNio.thread(this::pumpUsbWrites, "PdaLinkProductUsbWriter");
+                writer.start();
+            }
             JSONObject ready = new JSONObject().put("version", 1).put("state", "ready");
             control("device-ready", 0, ready, "", null, generation);
             while (!closed.get()) {
-                dispatch(ProductUsbFrames.read(input));
+                ProductUsbFrames.Frame frame = ProductUsbFrames.read(input);
+                if (nio == null) {
+                    dispatch(frame);
+                } else {
+                    nio.submit(frame);
+                }
             }
         } catch (JSONException ex) {
             throw new IOException("Invalid Product USB control fields");
         } finally {
             close();
+            if (nio != null) {
+                nio.close();
+            }
         }
     }
 
@@ -108,6 +174,11 @@ final class ProductUsbMux implements Closeable {
         }
         if (frame.binaryBody == null && "stream-open".equals(frame.type)) {
             open(frame);
+            return;
+        }
+
+        if (nio != null) {
+            nio.receive(frame);
             return;
         }
 
@@ -145,7 +216,12 @@ final class ProductUsbMux implements Closeable {
     }
 
     private void hello(ProductUsbFrames.Frame frame) throws IOException, JSONException {
-        clearStreams();
+        if (nio == null) {
+            clearStreams();
+        } else {
+            generation++;
+            nio.clearStreams();
+        }
         boolean muxRequested = hasCapability(frame.fields.optJSONArray("capabilities"), CAPABILITY);
         lastStreamId = frame.id;
         String fingerprint = frame.fields.optString("fingerprint", "").trim();
@@ -169,7 +245,19 @@ final class ProductUsbMux implements Closeable {
                 .put("host_trust", approved ? "trusted" : "untrusted")
                 .put("fingerprint", hasIdentity ? fingerprint : "")
                 .put("capabilities", capabilities);
+        int peerLimit = ProductUsbFrames.protocolInteger(frame.fields, "max_streams");
+        boolean version2 = nio != null && muxRequested
+                && ProductUsbFrames.protocolInteger(frame.fields, "mux_version") == MUX_VERSION
+                && peerLimit >= 3;
+        streamLimit = version2 ? Math.min(MAX_STREAMS, peerLimit) : LEGACY_MAX_STREAMS;
+        window = version2 ? V2_CREDIT : CREDIT;
+        if (version2) {
+            reply.put("mux_version", MUX_VERSION).put("max_streams", MAX_STREAMS);
+        }
         control("hello", frame.id, reply, "", null, generation);
+        if (muxApproved) {
+            trust.negotiated(version2 ? MUX_VERSION : 1, streamLimit, window);
+        }
         if (hasIdentity && !approved) {
             trust.requestApproval(approvalId, hostName);
         }
@@ -222,10 +310,20 @@ final class ProductUsbMux implements Closeable {
         }
     }
 
-    private void openConnect(ProductUsbFrames.Frame frame) throws IOException {
+    private void openConnect(ProductUsbFrames.Frame frame) throws IOException, JSONException {
         String authority = frame.fields.optString("authority");
-        if (!AUTHORITY.matcher(authority).matches() || !validPort(authority)) {
+        ConnectTarget target;
+        try {
+            if (!AUTHORITY.matcher(authority).matches()) {
+                throw new IOException("invalid CONNECT target");
+            }
+            target = ConnectTarget.parse(authority);
+        } catch (IOException ex) {
             error(frame.id, "invalid CONNECT target", generation);
+            return;
+        }
+        if (nio != null) {
+            nio.open(frame.id, target, egress.snapshot(), streamLimit, window);
             return;
         }
         Tunnel tunnel = null;
@@ -233,7 +331,7 @@ final class ProductUsbMux implements Closeable {
             if (closed.get()) {
                 return;
             }
-            if (streams.size() < MAX_STREAMS) {
+            if (streams.size() < LEGACY_MAX_STREAMS) {
                 tunnel = new Tunnel(frame.id, generation, authority);
                 streams.put(frame.id, tunnel);
             }
@@ -247,11 +345,6 @@ final class ProductUsbMux implements Closeable {
         } catch (RejectedExecutionException ex) {
             tunnel.reset("too many open streams");
         }
-    }
-
-    private static boolean validPort(String authority) {
-        int port = Integer.parseInt(authority.substring(authority.lastIndexOf(':') + 1));
-        return port > 0 && port <= 65535;
     }
 
     private void reply(int id, String text) throws IOException {
@@ -274,7 +367,47 @@ final class ProductUsbMux implements Closeable {
         return write(ProductUsbFrames.control(type, id, fields, payload), tunnel, session);
     }
 
+    private void queueNioFrame(byte[] frame) throws IOException {
+        if (!write(frame, null, generation)) {
+            throw new IOException("Product USB session closed");
+        }
+    }
+
     private boolean write(byte[] frame, Tunnel tunnel, int session) throws IOException {
+        if (outgoing == null) {
+            return writeNow(frame, tunnel, session);
+        }
+        if (closed.get() || generation != session) {
+            return false;
+        }
+        try {
+            if (outgoing.offer(new Outgoing(frame, session), WRITE_QUEUE_TIMEOUT_SECS, TimeUnit.SECONDS)) {
+                return true;
+            }
+            close();
+            throw new IOException("Product USB output queue timed out");
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Product USB output interrupted", ex);
+        }
+    }
+
+    private void pumpUsbWrites() {
+        try {
+            while (!closed.get()) {
+                Outgoing frame = outgoing.take();
+                writeNow(frame.bytes, null, frame.generation);
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } catch (IOException ignored) {
+            // writeNow closes the session.
+        } finally {
+            outgoing.clear();
+        }
+    }
+
+    private boolean writeNow(byte[] frame, Tunnel tunnel, int session) throws IOException {
         synchronized (writeLock) {
             if (closed.get() || generation != session || (tunnel != null && tunnel.finished)) {
                 return false;
@@ -306,8 +439,15 @@ final class ProductUsbMux implements Closeable {
     @Override
     public void close() {
         if (closed.compareAndSet(false, true)) {
+            if (nio != null) {
+                nio.close();
+            } else {
+                clearStreams();
+            }
+            if (writer != null) {
+                writer.interrupt();
+            }
             closeQuietly(link);
-            clearStreams();
             workers.shutdownNow();
         }
     }

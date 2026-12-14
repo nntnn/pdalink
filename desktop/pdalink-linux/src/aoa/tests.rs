@@ -12,9 +12,40 @@ use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 
 use super::*;
-use crate::aoa::wire::{DATA_SIZE, WINDOW};
+use crate::aoa::wire::DATA_SIZE;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(12);
+
+#[test]
+fn negotiates_v2_only_when_both_peer_fields_are_supported() {
+    let current = MuxLimits::CURRENT;
+    assert_eq!(
+        MuxLimits::from_peer(&json!({ "mux_version": 2, "max_streams": 900 })),
+        current
+    );
+    assert_eq!(
+        MuxLimits::from_peer(&json!({ "mux_version": 2, "max_streams": 33 })),
+        MuxLimits {
+            max_streams: 33,
+            ..current
+        }
+    );
+    for fields in [
+        json!({}),
+        json!({"mux_version": 2}),
+        json!({"max_streams": 256}),
+        json!({"mux_version": 3, "max_streams": 256}),
+        json!({"mux_version": "2", "max_streams": 256}),
+        json!({"mux_version": 2.0, "max_streams": 256}),
+        json!({"mux_version": 2, "max_streams": "256"}),
+        json!({"mux_version": 2, "max_streams": 256.0}),
+        json!({"mux_version": 2, "max_streams": 2}),
+        json!({"mux_version": 2, "max_streams": -1}),
+        json!({"mux_version": 2, "max_streams": 2147483648_u64}),
+    ] {
+        assert_eq!(MuxLimits::from_peer(&fields), MuxLimits::LEGACY, "{fields}");
+    }
+}
 
 #[tokio::test]
 async fn framing_preserves_fragmented_controls_and_binary_data() {
@@ -89,7 +120,7 @@ async fn loopback_connect_pac_twenty_parallel_streams_and_half_closes() {
         let (host, phone) = tokio::io::duplex(32 * 1024);
         let phone_half_closed = Arc::new(AtomicUsize::new(0));
         let result = Arc::clone(&phone_half_closed);
-        let peer = tokio::spawn(async move { emulate_phone(phone, result).await });
+        let peer = tokio::spawn(emulate_phone(phone, result, MuxLimits::LEGACY));
         let session = Session::start_on_wire(host, cancel.clone(), "fake-fingerprint", "test")
             .await
             .unwrap();
@@ -107,7 +138,9 @@ async fn loopback_connect_pac_twenty_parallel_streams_and_half_closes() {
             tasks.spawn(async move {
                 let stream = tunnel(endpoint, "echo.example:443", b"Buffered payload").await?;
                 let (mut read, mut write) = stream.into_split();
-                let data: Vec<u8> = (0..WINDOW * 2 + 29).map(|i| (i + id) as u8).collect();
+                let data: Vec<u8> = (0..MuxLimits::LEGACY.window * 2 + 29)
+                    .map(|i| (i + id) as u8)
+                    .collect();
                 let mut response = Vec::new();
                 tokio::try_join!(
                     async {
@@ -154,19 +187,28 @@ async fn loopback_connect_pac_twenty_parallel_streams_and_half_closes() {
 
 #[tokio::test]
 async fn saturated_listener_queues_connects_and_still_serves_checks() {
+    check_saturated_listener(MuxLimits::LEGACY).await;
+}
+
+#[tokio::test]
+async fn v2_saturated_listener_still_serves_checks() {
+    check_saturated_listener(MuxLimits::CURRENT).await;
+}
+
+async fn check_saturated_listener(limits: MuxLimits) {
     check(async {
         let cancel = CancellationToken::new();
         let (host, phone) = tokio::io::duplex(32 * 1024);
-        let peer = tokio::spawn(emulate_phone(phone, Arc::new(AtomicUsize::new(0))));
+        let peer = tokio::spawn(emulate_phone(phone, Arc::new(AtomicUsize::new(0)), limits));
         let session = Session::start_on_wire(host, cancel.clone(), "fake-fingerprint", "test")
             .await
             .unwrap();
+        assert_eq!(session.limits(), limits);
         let endpoint = session.endpoint();
 
-        // 61 and 62 ordinary streams are admitted. 63, 64 and 65 stay
-        // connected while all data slots are held.
+        // Further ordinary clients wait in order while all data slots are held.
         let mut active = Vec::new();
-        for _ in 0..MAX_DATA_STREAMS {
+        for _ in 0..limits.max_streams - RESERVED_STREAMS {
             active.push(tunnel(endpoint, "held.example:443", b"").await.unwrap());
         }
         let mut first = send_request(
@@ -252,10 +294,11 @@ async fn saturated_listener_queues_connects_and_still_serves_checks() {
 
 #[tokio::test(start_paused = true)]
 async fn queue_bounds_waiters_and_counts_overflow_and_timeouts() {
-    let lane = Lane::new(MAX_DATA_STREAMS, MAX_WAITING);
+    let max_data_streams = MuxLimits::CURRENT.max_streams - RESERVED_STREAMS;
+    let lane = Lane::new(max_data_streams, MAX_WAITING);
     let active = lane
         .active
-        .acquire_many(MAX_DATA_STREAMS as u32)
+        .acquire_many(max_data_streams as u32)
         .await
         .unwrap();
     let deadline = Instant::now() + QUEUE_TIMEOUT;
@@ -279,11 +322,53 @@ async fn queue_bounds_waiters_and_counts_overflow_and_timeouts() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn unopened_connect_resets_after_fifteen_seconds() {
+    let (host, mut phone) = tokio::io::duplex(32 * 1024);
+    let cancel = CancellationToken::new();
+    let mux = Mux::start(host, cancel.clone(), 0, MuxLimits::CURRENT);
+    let start = Instant::now();
+    let (failed, id) = tokio::join!(mux.connect("unresponsive.example:443", None), async {
+        let id = read_control(&mut phone, "stream-open")
+            .await
+            .unwrap()
+            .stream_id;
+        assert_eq!(
+            read_control(&mut phone, "stream-error")
+                .await
+                .unwrap()
+                .stream_id,
+            id
+        );
+        id
+    });
+    assert!(matches!(failed, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+    assert_eq!(start.elapsed(), Duration::from_secs(15));
+
+    // A late OPENED may already be on the wire. The next stream still opens normally.
+    control(&mut phone, id, "stream-opened", json!({}))
+        .await
+        .unwrap();
+    let (connected, ()) = tokio::join!(mux.connect("ready.example:443", None), async {
+        let next = read_control(&mut phone, "stream-open")
+            .await
+            .unwrap()
+            .stream_id;
+        assert!(next > id);
+        control(&mut phone, next, "stream-opened", json!({}))
+            .await
+            .unwrap();
+    });
+    assert!(connected.is_ok());
+    assert!(!cancel.is_cancelled());
+    cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
 async fn resets_both_kinds_of_stranded_half_closed_streams() {
     for local_fin in [true, false] {
         let (host, mut phone) = tokio::io::duplex(32 * 1024);
         let cancel = CancellationToken::new();
-        let mux = Mux::start(host, cancel.clone(), 0);
+        let mux = Mux::start(host, cancel.clone(), 0, MuxLimits::LEGACY);
         let opening =
             tokio::spawn(async move { mux.connect("half-close.example:443", None).await });
         let id = read_control(&mut phone, "stream-open")
@@ -336,7 +421,7 @@ async fn resets_both_kinds_of_stranded_half_closed_streams() {
 async fn payload_activity_postpones_idle_reaping() {
     let (host, mut phone) = tokio::io::duplex(32 * 1024);
     let cancel = CancellationToken::new();
-    let mux = Mux::start(host, cancel.clone(), 0);
+    let mux = Mux::start(host, cancel.clone(), 0, MuxLimits::LEGACY);
     let opening = tokio::spawn(async move { mux.connect("idle.example:443", None).await });
     let id = read_control(&mut phone, "stream-open")
         .await
@@ -372,10 +457,16 @@ async fn payload_activity_postpones_idle_reaping() {
 
 #[tokio::test]
 async fn uploader_waits_until_peer_returns_credit() {
+    for limits in [MuxLimits::LEGACY, MuxLimits::CURRENT] {
+        check_send_window(limits).await;
+    }
+}
+
+async fn check_send_window(limits: MuxLimits) {
     check(async {
         let (host, mut phone) = tokio::io::duplex(32 * 1024);
         let cancel = CancellationToken::new();
-        let mux = Mux::start(host, cancel.clone(), 0);
+        let mux = Mux::start(host, cancel.clone(), 0, limits);
         let opening = tokio::spawn(async move { mux.connect("window.example:443", None).await });
         let id = read_control(&mut phone, "stream-open")
             .await
@@ -385,17 +476,20 @@ async fn uploader_waits_until_peer_returns_credit() {
             .await
             .unwrap();
         let stream = opening.await.unwrap().unwrap();
-        let (mut client, proxy) = tokio::io::duplex(WINDOW * 2);
+        let (mut client, proxy) = tokio::io::duplex(limits.window * 2);
         let (read, write) = tokio::io::split(proxy);
         let relay = tokio::spawn(async move { stream.relay(read, write, None).await });
-        client.write_all(&vec![22; WINDOW + 1]).await.unwrap();
+        client
+            .write_all(&vec![22; limits.window + 1])
+            .await
+            .unwrap();
         client.shutdown().await.unwrap();
 
         let mut first = 0;
-        while first < WINDOW {
+        while first < limits.window {
             first += read_data(&mut phone, id).await.unwrap().len();
         }
-        assert_eq!(first, WINDOW);
+        assert_eq!(first, limits.window);
         assert!(
             timeout(Duration::from_millis(100), wire::read(&mut phone))
                 .await
@@ -423,10 +517,16 @@ async fn uploader_waits_until_peer_returns_credit() {
 
 #[tokio::test]
 async fn rejects_data_after_receive_credit_is_exhausted() {
+    for limits in [MuxLimits::LEGACY, MuxLimits::CURRENT] {
+        check_receive_window(limits).await;
+    }
+}
+
+async fn check_receive_window(limits: MuxLimits) {
     check(async {
         let (host, mut phone) = tokio::io::duplex(32 * 1024);
         let cancel = CancellationToken::new();
-        let mux = Mux::start(host, cancel.clone(), 0);
+        let mux = Mux::start(host, cancel.clone(), 0, limits);
         let opening = tokio::spawn(async move { mux.connect("window.example:443", None).await });
         let id = read_control(&mut phone, "stream-open")
             .await
@@ -437,7 +537,7 @@ async fn rejects_data_after_receive_credit_is_exhausted() {
             .unwrap();
         let _stalled = opening.await.unwrap().unwrap();
 
-        for _ in 0..WINDOW / DATA_SIZE {
+        for _ in 0..limits.window / DATA_SIZE {
             send_data(&mut phone, id, vec![19; DATA_SIZE])
                 .await
                 .unwrap();
@@ -496,22 +596,26 @@ struct SimStream {
     upload: usize,
 }
 
-async fn emulate_phone(mut io: DuplexStream, half_closed: Arc<AtomicUsize>) -> io::Result<()> {
+async fn emulate_phone(
+    mut io: DuplexStream,
+    half_closed: Arc<AtomicUsize>,
+    limits: MuxLimits,
+) -> io::Result<()> {
     let intro = read_control(&mut io, "hello").await?;
     let mut last_id = intro.stream_id;
-    control(
-        &mut io,
-        intro.stream_id,
-        "hello",
-        json!({
-            "version": 1,
-            "permission": "granted",
-            "host_trust": "trusted",
-            "fingerprint": intro.fields["fingerprint"],
-            "capabilities": [CAPABILITY]
-        }),
-    )
-    .await?;
+    assert_eq!(MuxLimits::from_peer(&intro.fields), MuxLimits::CURRENT);
+    let mut fields = json!({
+        "version": 1,
+        "permission": "granted",
+        "host_trust": "trusted",
+        "fingerprint": intro.fields["fingerprint"],
+        "capabilities": [CAPABILITY]
+    });
+    if limits.version == MuxLimits::CURRENT.version {
+        fields["mux_version"] = json!(limits.version);
+        fields["max_streams"] = json!(limits.max_streams);
+    }
+    control(&mut io, intro.stream_id, "hello", fields).await?;
 
     let mut streams = HashMap::new();
     loop {
@@ -522,7 +626,7 @@ async fn emulate_phone(mut io: DuplexStream, half_closed: Arc<AtomicUsize>) -> i
                 "stream-open" => {
                     assert!(id > last_id);
                     last_id = id;
-                    assert!(streams.len() < MAX_STREAMS);
+                    assert!(streams.len() < limits.max_streams);
                     match message.fields["target"].as_str() {
                         Some("health") => query_result(&mut io, id, b"ok").await?,
                         Some("connect") => {
@@ -538,7 +642,7 @@ async fn emulate_phone(mut io: DuplexStream, half_closed: Arc<AtomicUsize>) -> i
                                         id,
                                         SimStream {
                                             authority,
-                                            credit: WINDOW,
+                                            credit: limits.window,
                                             received: VecDeque::new(),
                                             peer_fin: false,
                                             upload: 0,
@@ -557,7 +661,7 @@ async fn emulate_phone(mut io: DuplexStream, half_closed: Arc<AtomicUsize>) -> i
                         continue;
                     };
                     stream.credit += message.fields["credit"].as_u64().unwrap() as usize;
-                    assert!(stream.credit <= WINDOW);
+                    assert!(stream.credit <= limits.window);
                     stream
                 }
                 "stream-close" => {

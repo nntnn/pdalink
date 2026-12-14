@@ -24,8 +24,8 @@ use tokio::time::{Instant, interval_at, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use self::mux::{MAX_STREAMS, Mux};
-use self::wire::{CAPABILITY, Control, Frame, MAX_STREAM_ID, invalid};
+use self::mux::Mux;
+use self::wire::{CAPABILITY, Control, Frame, MAX_STREAM_ID, MuxLimits, RESERVED_STREAMS, invalid};
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(5);
@@ -35,9 +35,6 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_WAITING: usize = 32;
 const MAX_PROBES_WAITING: usize = 2;
-// Data, verification CONNECT, and health query share the Rust mux limit.
-const MAX_DATA_STREAMS: usize = MAX_STREAMS - 2;
-const MAX_HEADERS: usize = MAX_STREAMS + MAX_WAITING;
 const PROBE_HOST: &[u8] = b"Host: www.cloudflare.com:443\r\n";
 const PROBE_AGENT: &[u8] =
     concat!("User-Agent: PdaLink/", env!("CARGO_PKG_VERSION"), "\r\n").as_bytes();
@@ -46,6 +43,8 @@ const HEADER_LIMIT: usize = 16 * 1024;
 pub(crate) struct Session {
     endpoint: ProxyEndpoint,
     cancel: CancellationToken,
+    #[cfg(test)]
+    limits: MuxLimits,
 }
 
 impl Session {
@@ -81,14 +80,20 @@ impl Session {
         host_name: &str,
     ) -> io::Result<Self> {
         let hello_id = 1 + (Uuid::new_v4().as_u128() as u32 % (MAX_STREAM_ID / 2));
-        tokio::select! {
+        let limits = tokio::select! {
             () = cancel.cancelled() => return Err(interrupted()),
             result = timeout(DIAL_TIMEOUT, hello(&mut wire, hello_id, fingerprint, host_name)) => {
-                result.map_err(|_| timed_out("AOA app did not answer. Open PdaLink and approve Product USB."))??;
+                result.map_err(|_| timed_out("AOA app did not answer. Open PdaLink and approve Product USB."))??
             }
-        }
-        let mux = Mux::start(wire, cancel.clone(), hello_id);
+        };
+        let mux = Mux::start(wire, cancel.clone(), hello_id, limits);
         health(&mux).await?;
+        eprintln!(
+            "AOA CONNECT mux v{}: max_streams={} window={} KiB",
+            limits.version,
+            limits.max_streams,
+            limits.window / 1024,
+        );
 
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let std::net::SocketAddr::V4(addr) = listener.local_addr()? else {
@@ -115,7 +120,12 @@ impl Session {
                 }
             }
         });
-        Ok(Self { endpoint, cancel })
+        Ok(Self {
+            endpoint,
+            cancel,
+            #[cfg(test)]
+            limits,
+        })
     }
 
     pub fn endpoint(&self) -> ProxyEndpoint {
@@ -124,6 +134,11 @@ impl Session {
 
     pub fn is_closed(&self) -> bool {
         self.cancel.is_cancelled()
+    }
+
+    #[cfg(test)]
+    fn limits(&self) -> MuxLimits {
+        self.limits
     }
 }
 
@@ -164,7 +179,7 @@ async fn hello(
     id: u32,
     fingerprint: &str,
     host_name: &str,
-) -> io::Result<()> {
+) -> io::Result<MuxLimits> {
     wire::write(
         io,
         &Control::new(
@@ -174,7 +189,9 @@ async fn hello(
                 "version": 1,
                 "fingerprint": fingerprint,
                 "host_name": host_name,
-                "capabilities": [CAPABILITY]
+                "capabilities": [CAPABILITY],
+                "mux_version": MuxLimits::CURRENT.version,
+                "max_streams": MuxLimits::CURRENT.max_streams
             }),
         )
         .into(),
@@ -205,7 +222,7 @@ async fn hello(
         {
             return Err(invalid("invalid AOA hello response"));
         }
-        return Ok(());
+        return Ok(MuxLimits::from_peer(&control.fields));
     }
 }
 
@@ -230,10 +247,10 @@ struct Admission {
 }
 
 impl Admission {
-    fn new() -> Self {
+    fn new(max_streams: usize) -> Self {
         Self {
-            headers: Arc::new(Semaphore::new(MAX_HEADERS)),
-            data: Lane::new(MAX_DATA_STREAMS, MAX_WAITING),
+            headers: Arc::new(Semaphore::new(max_streams + MAX_WAITING)),
+            data: Lane::new(max_streams - RESERVED_STREAMS, MAX_WAITING),
             probes: Lane::new(1, MAX_PROBES_WAITING),
         }
     }
@@ -295,7 +312,7 @@ async fn serve(
     mux: Arc<Mux>,
     cancel: CancellationToken,
 ) {
-    let admission = Arc::new(Admission::new());
+    let admission = Arc::new(Admission::new(mux.max_streams()));
     let mut header_rejected = 0;
     let mut previous = ([0; 4], [0; 4], 0);
     let mut summary = interval_at(Instant::now() + SUMMARY_INTERVAL, SUMMARY_INTERVAL);

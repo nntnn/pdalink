@@ -50,6 +50,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class ProxyService extends Service {
     private static final String TAG = "PdaLinkService";
@@ -78,6 +79,7 @@ public class ProxyService extends Service {
     private static final int MAX_BROADCAST_SESSIONS = 64;
     private static final long PRODUCT_USB_REOPEN_DELAY_MS = 1000L;
     private static final int PRODUCT_USB_REOPEN_LIMIT = 5;
+    private static final long PRODUCT_USB_SNAPSHOT_DELAY_MS = 250L;
     private static final int MAX_BROADCAST_RECENT_SESSIONS = 20;
     private static final long WIFI_DIRECT_CLIENT_DROP_RECOVERY_DELAY_MS = 45000L;
     private static final long WIFI_DIRECT_STALL_DELAY_MS = 180000L;
@@ -182,6 +184,13 @@ public class ProxyService extends Service {
     private int productUsbGeneration;
     private int productUsbReopenAttempts;
     private final Runnable productUsbReopen = this::startProductUsbBridge;
+    private final AtomicBoolean productUsbSnapshotPending = new AtomicBoolean();
+    private final Runnable productUsbSnapshot = () -> {
+        productUsbSnapshotPending.set(false);
+        if (usbProxyServer != null) {
+            broadcastSnapshot();
+        }
+    };
     private final BroadcastReceiver productUsbReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
@@ -1835,14 +1844,16 @@ public class ProxyService extends Service {
             return;
         }
         closeProductUsbBridge(false);
-        int port = usbProxyPort();
-        if (port <= 0) {
+        HttpProxyServer proxy = usbProxyServer;
+        int port = proxy == null ? -1 : proxy.getPort();
+        if (port <= 0 || networkSelector == null) {
             productUsbStatus = "proxy unavailable";
             status("Product USB bridge waiting for proxy port");
             return;
         }
         int generation = productUsbGeneration;
-        productUsbBridge = new ProductUsbBridge(this, port,
+        productUsbBridge = new ProductUsbBridge(this, port, networkSelector,
+                target -> proxy.observeDirectConnect(target, this::scheduleProductUsbSnapshot),
                 line -> mainHandler.post(() -> productUsbBridgeStatus(generation, line)),
                 () -> mainHandler.post(() -> productUsbBridgeEnded(generation)));
 
@@ -1884,6 +1895,12 @@ public class ProxyService extends Service {
             productUsbStatus = "bridge disconnected";
         }
         status(line);
+    }
+
+    private void scheduleProductUsbSnapshot() {
+        if (usbProxyServer != null && productUsbSnapshotPending.compareAndSet(false, true)) {
+            mainHandler.postDelayed(productUsbSnapshot, PRODUCT_USB_SNAPSHOT_DELAY_MS);
+        }
     }
 
     private void productUsbBridgeEnded(int generation) {

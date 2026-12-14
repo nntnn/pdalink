@@ -10,11 +10,10 @@ import android.os.Build;
 
 import java.io.Closeable;
 import java.io.IOException;
-import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.net.SocketTimeoutException;
+import java.nio.channels.SocketChannel;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -22,12 +21,6 @@ final class NetworkSelector implements Closeable {
     interface StatusSink {
         void status(String line);
     }
-
-    /**
-     * Kept below the Linux/Windows TUN CONNECT timeout (10 s) so a phone-side
-     * socket never outlives the client that is waiting for it.
-     */
-    private static final int CONNECT_TIMEOUT_MS = 8_000;
 
     private final ConnectivityManager connectivityManager;
     private final StatusSink statusSink;
@@ -108,9 +101,7 @@ final class NetworkSelector implements Closeable {
     }
 
     Socket openSocket(String host, int port) throws IOException {
-        if (DestinationPolicy.isLocalOnlyLiteral(host)) {
-            throw new DestinationPolicy.BlockedDestinationException(host);
-        }
+        DestinationPolicy.checkLiteral(host);
         Network network = cellularNetwork;
         try {
             Socket socket = openWithNetwork(network, host, port);
@@ -135,9 +126,35 @@ final class NetworkSelector implements Closeable {
     }
 
     static boolean shouldRetryOnDefaultNetwork(IOException ex) {
-        return !(ex instanceof DestinationPolicy.BlockedDestinationException
-                || ex instanceof SocketTimeoutException
-                || ex instanceof ConnectException);
+        return DestinationPolicy.shouldRetryOnDefaultNetwork(ex);
+    }
+
+    ProductUsbNio.Egress usbEgress() {
+        Network preferred = cellularNetwork;
+        return new ProductUsbNio.Egress() {
+            @Override
+            public boolean hasPreferredNetwork() {
+                return preferred != null;
+            }
+
+            @Override
+            public InetAddress[] resolve(String host, boolean fallback) throws IOException {
+                return fallback ? InetAddress.getAllByName(host) : preferred.getAllByName(host);
+            }
+
+            @Override
+            public void bind(SocketChannel channel, boolean fallback) throws IOException {
+                if (!fallback) {
+                    // Network binds the channel's actual socket before connect.
+                    preferred.bindSocket(channel.socket());
+                }
+            }
+
+            @Override
+            public void connected(boolean fallback) {
+                proxyUpstream = fallback ? defaultTransport() : "cellular";
+            }
+        };
     }
 
     String getEgress() {
@@ -171,44 +188,25 @@ final class NetworkSelector implements Closeable {
         if (network == null) {
             throw new IOException("No active cellular network");
         }
-        InetAddress[] addresses = network.getAllByName(host);
-        IOException last = null;
-        boolean blocked = false;
-        for (InetAddress address : addresses) {
-            if (DestinationPolicy.isLocalOnly(address)) {
-                blocked = true;
-                continue;
-            }
-            Socket socket = network.getSocketFactory().createSocket();
-            try {
-                socket.connect(new InetSocketAddress(address, port), CONNECT_TIMEOUT_MS);
-                return socket;
-            } catch (IOException ex) {
-                last = ex;
-                try {
-                    socket.close();
-                } catch (IOException ignored) {
-                }
-            }
-        }
-        if (last == null && blocked) {
-            throw new DestinationPolicy.BlockedDestinationException(host);
-        }
-        throw last == null ? new IOException("No resolved address for " + host) : last;
+        return connectAddresses(host, port, network.getAllByName(host),
+                () -> network.getSocketFactory().createSocket());
     }
 
     private Socket openWithDefaultNetwork(String host, int port) throws IOException {
+        return connectAddresses(host, port, InetAddress.getAllByName(host), Socket::new);
+    }
+
+    private interface SocketFactory {
+        Socket create() throws IOException;
+    }
+
+    private Socket connectAddresses(String host, int port, InetAddress[] resolved, SocketFactory sockets)
+            throws IOException {
         IOException last = null;
-        InetAddress[] addresses = InetAddress.getAllByName(host);
-        boolean blocked = false;
-        for (InetAddress address : addresses) {
-            if (DestinationPolicy.isLocalOnly(address)) {
-                blocked = true;
-                continue;
-            }
-            Socket socket = new Socket();
+        for (InetAddress address : DestinationPolicy.publicAddresses(host, resolved)) {
+            Socket socket = sockets.create();
             try {
-                socket.connect(new InetSocketAddress(address, port), CONNECT_TIMEOUT_MS);
+                socket.connect(new InetSocketAddress(address, port), ConnectTarget.CONNECT_TIMEOUT_MS);
                 return socket;
             } catch (IOException ex) {
                 last = ex;
@@ -218,13 +216,7 @@ final class NetworkSelector implements Closeable {
                 }
             }
         }
-        if (last != null) {
-            throw last;
-        }
-        if (blocked) {
-            throw new DestinationPolicy.BlockedDestinationException(host);
-        }
-        throw new IOException("No resolved address for " + host);
+        throw last;
     }
 
     @Override

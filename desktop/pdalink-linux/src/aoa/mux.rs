@@ -12,12 +12,10 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-use super::wire::{self, Control, DATA_SIZE, Frame, MAX_STREAM_ID, WINDOW, invalid};
+use super::wire::{self, Control, DATA_SIZE, Frame, MAX_STREAM_ID, MuxLimits, invalid};
 use super::{DIAL_TIMEOUT, timed_out};
 
-pub(super) const MAX_STREAMS: usize = 64;
 const QUERY_LIMIT: usize = 4096;
-const FRAME_QUEUE: usize = 64;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 // Allow protocols time to send a delayed response after a half-close.
 const HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -29,6 +27,7 @@ pub(super) struct Mux {
     send: mpsc::Sender<Frame>,
     queries: Semaphore,
     cancel: CancellationToken,
+    limits: MuxLimits,
 }
 
 struct Inner {
@@ -44,6 +43,7 @@ enum Kind {
 
 struct StreamState {
     kind: Kind,
+    window: usize,
     progress: Mutex<Progress>,
     changed: Notify,
     cancelled: CancellationToken,
@@ -69,8 +69,10 @@ impl Mux {
         io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         cancel: CancellationToken,
         hello_id: u32,
+        limits: MuxLimits,
     ) -> Arc<Self> {
-        let (send, mut outgoing) = mpsc::channel(FRAME_QUEUE);
+        // Budget one queued frame per stream across the link (at most 2 MiB of DATA).
+        let (send, mut outgoing) = mpsc::channel(limits.max_streams);
         let mux = Arc::new(Self {
             inner: Mutex::new(Inner {
                 next_id: hello_id + 1,
@@ -79,6 +81,7 @@ impl Mux {
             send,
             queries: Semaphore::new(1),
             cancel,
+            limits,
         });
         let link = Arc::clone(&mux);
         tokio::spawn(async move {
@@ -113,6 +116,10 @@ impl Mux {
             link.cancel.cancel();
         });
         mux
+    }
+
+    pub fn max_streams(&self) -> usize {
+        self.limits.max_streams
     }
 
     async fn dispatch(&self, frame: Frame) -> io::Result<()> {
@@ -175,7 +182,7 @@ impl Mux {
             result = self.send.reserve() => result.map_err(|_| closed())?,
         };
         let mut inner = self.inner.lock().unwrap();
-        if inner.streams.len() >= MAX_STREAMS {
+        if inner.streams.len() >= self.limits.max_streams {
             return Err(io::Error::other("AOA connection limit reached"));
         }
         if inner.next_id > MAX_STREAM_ID {
@@ -184,18 +191,20 @@ impl Mux {
         }
         let id = inner.next_id;
         inner.next_id += 1;
+        let window = if kind == Kind::Connect {
+            self.limits.window
+        } else {
+            QUERY_LIMIT
+        };
         let state = Arc::new(StreamState {
             kind,
+            window,
             progress: Mutex::new(Progress {
                 opened: false,
                 peer_fin: false,
                 last_activity: Instant::now(),
                 send_credit: 0,
-                receive_credit: if kind == Kind::Connect {
-                    WINDOW
-                } else {
-                    QUERY_LIMIT
-                },
+                receive_credit: window,
                 received: VecDeque::new(),
             }),
             changed: Notify::new(),
@@ -233,17 +242,17 @@ impl StreamState {
             Frame::Control(control) => match control.kind.as_str() {
                 "stream-opened" if self.kind == Kind::Connect && !progress.opened => {
                     progress.opened = true;
-                    progress.send_credit = WINDOW;
+                    progress.send_credit = self.window;
                 }
                 "stream-window" if self.kind == Kind::Connect && progress.opened => {
                     let credit = control
                         .fields
                         .get("credit")
                         .and_then(|value| value.as_u64())
-                        .filter(|value| (1..=WINDOW as u64).contains(value))
+                        .filter(|value| (1..=self.window as u64).contains(value))
                         .ok_or_else(|| invalid("invalid AOA stream window"))?
                         as usize;
-                    if progress.send_credit + credit > WINDOW {
+                    if progress.send_credit + credit > self.window {
                         return Err(invalid("AOA stream returned excessive credit"));
                     }
                     progress.send_credit += credit;
