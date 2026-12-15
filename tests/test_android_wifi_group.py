@@ -20,7 +20,7 @@ class AndroidWifiGroupContractTest(unittest.TestCase):
             :self.service.index("private String loadLegacyOwnedGroupSsid()")
         ]
         self.assertIn("closeWifiProxyServer()", conflict)
-        self.assertIn("wifiGroupOwned = false", conflict)
+        self.assertIn("setWifiGroupOwned(false)", conflict)
         self.assertIn("left untouched", conflict)
         self.assertNotIn("removeGroup", conflict)
 
@@ -66,7 +66,7 @@ class AndroidWifiGroupContractTest(unittest.TestCase):
                       guard)
         self.assertIn("!wifiDirectEnabled || startupWifiGroupCheckPending", self.service)
         self.assertIn("inspectStartupGroupWhenIdle();", self.service)
-        self.assertLess(guard.index("wifiGroupOwned = true"),
+        self.assertLess(guard.index("setWifiGroupOwned(true)"),
                         guard.index("if (startupWifiGroupCheckPending)"))
         removal = self.service[
             self.service.index("private void waitForWifiGroupRemoval(")
@@ -146,10 +146,8 @@ class AndroidWifiGroupContractTest(unittest.TestCase):
             self.service.index("private void acceptOwnedWifiGroup")
             :self.service.index("private String groupClientAddress")
         ]
-        self.assertIn(
-            "else if (WifiDirectClientRecovery.shouldSchedule",
-            acceptance,
-        )
+        self.assertLess(acceptance.index("WifiDirectClientRecovery.shouldSchedule("),
+                        acceptance.index("scheduleWifiDirectClientDropRecovery();"))
 
         recovery = self.service[
             self.service.index("private void scheduleWifiDirectClientDropRecovery")
@@ -168,8 +166,14 @@ class AndroidWifiGroupContractTest(unittest.TestCase):
         self.assertIn("!isCurrentP2pRequest(channel, requestGeneration)", stall)
         self.assertIn("!isOwnedWifiGroup(group)", stall)
         self.assertIn("!group.getClientList().isEmpty()", stall)
-        self.assertLess(stall.index("cancelWifiDirectClientDropRecovery()"),
+        self.assertLess(stall.index("wifiLastStallRecovery = android.os.SystemClock.elapsedRealtime()"),
                         stall.index("recreateWifiDirectGroup("))
+        recreation = self.service[
+            self.service.index("private void recreateWifiDirectGroup(")
+            :self.service.index("private void waitForWifiGroupRemoval(")
+        ]
+        self.assertLess(recreation.index("cancelWifiDirectClientDropRecovery()"),
+                        recreation.index("wifiP2pManager.removeGroup("))
 
     def test_missing_group_starts_bounded_retries_without_periodic_polling(self):
         recovery = self.service[

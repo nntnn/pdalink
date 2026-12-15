@@ -60,7 +60,7 @@ class AndroidWifiBandContractTest(unittest.TestCase):
         shutdown = self.service[self.service.index("public void onDestroy()"):
                                 self.service.index("public IBinder onBind")]
         self.assertLess(shutdown.index("removeWifiGroupBestEffort()"),
-                        shutdown.index("wifiGroupOwned = false"))
+                        shutdown.index("setWifiGroupOwned(false)"))
 
     def test_requested_and_actual_band_are_reported(self):
         self.assertIn("EXTRA_WIFI_BAND", self.actions)

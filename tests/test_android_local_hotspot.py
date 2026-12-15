@@ -22,8 +22,18 @@ class AndroidLocalHotspotContractTests(unittest.TestCase):
         local_branch = source.index("ACTION_START_LOCAL_HOTSPOT.equals(action)")
         self.assertIn("stopLocalHotspot();", source[direct_branch : direct_branch + 1400])
         self.assertIn("prepareLocalHotspot();", source[local_branch : local_branch + 1200])
-        self.assertIn("removeOwnedWifiGroupForLocalHotspot();", source)
-        self.assertIn("setWifiDirectEnabled(false);", source)
+        preparation = source[
+            source.index("private void prepareLocalHotspot()") :
+            source.index("private void removeOwnedWifiGroupForLocalHotspot(")
+        ]
+        self.assertLess(preparation.index("if (!isOwnedWifiGroup(group))"),
+                        preparation.index("removeOwnedWifiGroupForLocalHotspot(generation);"))
+        cleanup = source[
+            source.index("private void finishWifiDirectCleanupForLocalHotspot()") :
+            source.index("private void startLocalHotspot()")
+        ]
+        self.assertLess(cleanup.index("setWifiDirectEnabled(false);"),
+                        cleanup.index("startLocalHotspot();"))
 
     def test_local_hotspot_proxy_uses_discovered_interface_address(self):
         source = (JAVA / "ProxyService.java").read_text(encoding="utf-8")
@@ -44,7 +54,10 @@ class AndroidLocalHotspotContractTests(unittest.TestCase):
         layout = (ROOT / "android/app/src/main/res/layout/activity_main.xml").read_text(encoding="utf-8")
 
         self.assertIn('android:id="@+id/wifi_mode_local_hotspot"', layout)
-        self.assertIn("startLocalHotspot();", source)
+        self.assertRegex(
+            source,
+            r"if \(selectedMode == R.id.wifi_mode_local_hotspot\)\s*\{\s*startLocalHotspot\(false\);",
+        )
         self.assertIn("ProxyActions.ACTION_START_LOCAL_HOTSPOT", source)
         self.assertIn("ProxyActions.ACTION_STOP_WIFI", source)
         self.assertIn("state.wifiClientSummary()", source)
