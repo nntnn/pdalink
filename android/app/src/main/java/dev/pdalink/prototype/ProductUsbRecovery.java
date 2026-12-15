@@ -35,6 +35,13 @@ final class ProductUsbRecovery {
         detachHandled = false;
     }
 
+    boolean accessoryReady(boolean present) {
+        if (!present) return false;
+        accessorySeen();
+        resetAttempts();
+        return true;
+    }
+
     void resetAttempts() {
         attempts = 0;
     }

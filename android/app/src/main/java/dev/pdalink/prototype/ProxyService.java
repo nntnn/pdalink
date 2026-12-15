@@ -1864,9 +1864,7 @@ public class ProxyService extends Service {
     }
 
     private void reopenAttachedProductUsb(long delayMillis) {
-        if (productUsbBridge == null && hasProductUsbAccessory()) {
-            productUsbRecovery.accessorySeen();
-            productUsbRecovery.resetAttempts();
+        if (productUsbBridge == null && productUsbRecovery.accessoryReady(hasProductUsbAccessory())) {
             scheduleProductUsbReopen(delayMillis, false);
         }
     }
@@ -1981,12 +1979,11 @@ public class ProxyService extends Service {
                 return;
             }
             if (watchOnly) {
-                if (!hasProductUsbAccessory()) {
+                if (!productUsbRecovery.accessoryReady(hasProductUsbAccessory())) {
                     clearProductUsbPermissionNotification();
                     scheduleProductUsbReopen(ProductUsbRecovery.WATCH_DELAY_MS, true);
                     return;
                 }
-                productUsbRecovery.resetAttempts();
             }
             startProductUsbBridge();
         };

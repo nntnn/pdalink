@@ -20,18 +20,20 @@ public class ProductUsbRecoveryTest {
         assertEquals(CHECK_ACCESSORY, ProductUsbRecovery.usbState(true, false, true, true, true));
         assertEquals(500, ProductUsbRecovery.ENUMERATION_DELAY_MS);
         assertTrue(ProductUsbRecovery.canReopen(true, false, 4, 4));
-        recovery.accessorySeen();
-        recovery.resetAttempts();
+        assertFalse(recovery.accessoryReady(false));
+        assertTrue(recovery.accessoryReady(true));
         assertEquals(new ProductUsbRecovery.Retry(1000, false), recovery.nextRetry());
     }
 
     @Test
     public void slowWatchContinuesWithoutUsbStateAndCanReopenWhenAccessoryAppears() {
         exhaustFastRetries();
+        assertFalse(recovery.accessoryReady(false));
         assertEquals(new ProductUsbRecovery.Retry(30_000, true), recovery.nextRetry());
+        assertFalse(recovery.accessoryReady(false));
         assertEquals(new ProductUsbRecovery.Retry(30_000, true), recovery.nextRetry());
         assertTrue(ProductUsbRecovery.canReopen(true, false, 4, 4));
-        recovery.resetAttempts();
+        assertTrue(recovery.accessoryReady(true));
         assertEquals(new ProductUsbRecovery.Retry(1000, false), recovery.nextRetry());
     }
 
