@@ -65,6 +65,7 @@ import java.util.Map;
 
 public class MainActivity extends Activity {
     static final String ACTION_SHOW_CLIENTLESS = "dev.pdalink.prototype.SHOW_CLIENTLESS";
+    static final String ACTION_RECONNECT_PRODUCT_USB = "dev.pdalink.prototype.RECONNECT_PRODUCT_USB";
     private static final String STATE_CLIENTLESS_PAGE = "clientless_page";
     private static final String PAC_PATH = "/proxy.pac";
     private static final int PERMISSION_REQUEST = 100;
@@ -227,7 +228,6 @@ public class MainActivity extends Activity {
             showPage(PAGE_CLIENTLESS);
         }
         handleClientlessIntent(getIntent());
-        handleProductUsbIntent(getIntent());
     }
 
     @Override
@@ -235,7 +235,6 @@ public class MainActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         handleClientlessIntent(intent);
-        handleProductUsbIntent(intent);
     }
 
     @Override
@@ -288,6 +287,26 @@ public class MainActivity extends Activity {
         renderWireGuard();
         sendServiceAction(ProxyActions.ACTION_REFRESH);
         startClientDurationTicker();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        Intent intent = getIntent();
+        if (intent != null && ACTION_RECONNECT_PRODUCT_USB.equals(intent.getAction())) {
+            intent.setAction(null);
+            startProductUsb();
+            return;
+        }
+        if (intent != null && UsbManager.ACTION_USB_ACCESSORY_ATTACHED.equals(intent.getAction())) {
+            intent.setAction(null);
+            handleProductUsbAttach(intent);
+            return;
+        }
+        if (!ProxyService.hasProductUsbBridge() && pendingProductAccessory == null) {
+            UsbAccessory accessory = firstProductUsbAccessory();
+            if (accessory != null) sendProductUsbServiceAction(accessory);
+        }
     }
 
     @Override
@@ -1236,6 +1255,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (!usbManager.hasPermission(accessory)) {
+            if (accessory.equals(pendingProductAccessory)) return;
             pendingProductAccessory = accessory;
             int permissionFlags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
             PendingIntent permissionIntent = PendingIntent.getBroadcast(
@@ -1299,10 +1319,7 @@ public class MainActivity extends Activity {
         return ProductUsbBridge.accessory(usbManager);
     }
 
-    private void handleProductUsbIntent(Intent intent) {
-        if (intent == null || !UsbManager.ACTION_USB_ACCESSORY_ATTACHED.equals(intent.getAction())) {
-            return;
-        }
+    private void handleProductUsbAttach(Intent intent) {
         UsbAccessory accessory = intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY);
         if (!ProductUsbBridge.matches(accessory)) {
             appendStatus("Product USB accessory did not match PdaLink.");

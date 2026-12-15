@@ -20,12 +20,18 @@ pub struct Paths {
 
 impl Paths {
     pub fn discover() -> io::Result<Self> {
+        Self::discover_with_state_default(None)
+    }
+
+    pub fn discover_with_state_default(state_home: Option<&str>) -> io::Result<Self> {
         let home = env::home_dir()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "user home is unavailable"))?;
         Ok(Self::from_locations(
             home,
             nonempty_env("PDALINK_CONFIG_HOME").or_else(|| nonempty_env("XDG_CONFIG_HOME")),
-            nonempty_env("PDALINK_STATE_HOME").or_else(|| nonempty_env("XDG_STATE_HOME")),
+            nonempty_env("PDALINK_STATE_HOME")
+                .or_else(|| state_home.map(OsString::from))
+                .or_else(|| nonempty_env("XDG_STATE_HOME")),
         ))
     }
 

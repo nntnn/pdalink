@@ -56,6 +56,9 @@ public class ProxyService extends Service {
     private static final String TAG = "PdaLinkService";
     private static final String CHANNEL_ID = "pdalink_proxy";
     private static final int NOTIFICATION_ID = 77;
+    private static final int PRODUCT_USB_PERMISSION_NOTIFICATION_ID = 79;
+    private static final String ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE";
+    private static boolean productUsbBridgeConnected;
     static final String PREFS_NAME = "pdalink_proxy";
     static final String PREF_MODE = "mode";
     static final String PREF_SCREEN_OFF_JOIN = "wifi_direct_screen_off_join";
@@ -77,8 +80,6 @@ public class ProxyService extends Service {
     private static final int[] USB_PROXY_CANDIDATE_PORTS = new int[]{8000};
     private static final int[] WIFI_PROXY_CANDIDATE_PORTS = new int[]{8001};
     private static final int MAX_BROADCAST_SESSIONS = 64;
-    private static final long PRODUCT_USB_REOPEN_DELAY_MS = 1000L;
-    private static final int PRODUCT_USB_REOPEN_LIMIT = 5;
     private static final long PRODUCT_USB_SNAPSHOT_DELAY_MS = 250L;
     private static final int MAX_BROADCAST_RECENT_SESSIONS = 20;
     private static final long WIFI_DIRECT_CLIENT_DROP_RECOVERY_DELAY_MS = 45000L;
@@ -182,8 +183,8 @@ public class ProxyService extends Service {
     private ProductUsbBridge productUsbBridge;
     private boolean productUsbEnabled;
     private int productUsbGeneration;
-    private int productUsbReopenAttempts;
-    private final Runnable productUsbReopen = this::startProductUsbBridge;
+    private final ProductUsbRecovery productUsbRecovery = new ProductUsbRecovery();
+    private Runnable productUsbReopen;
     private final AtomicBoolean productUsbSnapshotPending = new AtomicBoolean();
     private final Runnable productUsbSnapshot = () -> {
         productUsbSnapshotPending.set(false);
@@ -195,21 +196,31 @@ public class ProxyService extends Service {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (!productUsbEnabled) return;
-            if (Intent.ACTION_USER_PRESENT.equals(intent.getAction())) {
-                // Android may defer accessory delivery until the phone is unlocked.
-                if (productUsbBridge == null && ProductUsbBridge.accessory(
-                        (UsbManager) getSystemService(Context.USB_SERVICE)) != null) {
-                    productUsbReopenAttempts = 0;
-                    startProductUsbBridge();
-                }
-                return;
-            }
-            UsbAccessory accessory = intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY);
-            if (ProductUsbBridge.matches(accessory)) {
-                productUsbReopenAttempts = 0;
-                closeProductUsbBridge(true);
-                status("Product USB accessory detached");
-                scheduleProductUsbReopen();
+            switch (intent.getAction()) {
+                case ACTION_USB_STATE:
+                    switch (ProductUsbRecovery.usbState(productUsbEnabled, productUsbBridge != null,
+                            intent.getBooleanExtra("connected", true),
+                            intent.getBooleanExtra("configured", false),
+                            intent.getBooleanExtra("accessory", false))) {
+                        case DETACH:
+                            handleProductUsbDetach();
+                            break;
+                        case CHECK_ACCESSORY:
+                            reopenAttachedProductUsb(ProductUsbRecovery.ENUMERATION_DELAY_MS);
+                            break;
+                        case IGNORE:
+                            break;
+                    }
+                    break;
+                case Intent.ACTION_USER_PRESENT:
+                    // Android may defer accessory delivery until the phone is unlocked.
+                    reopenAttachedProductUsb(0);
+                    break;
+                case UsbManager.ACTION_USB_ACCESSORY_DETACHED:
+                    if (ProductUsbBridge.matches(intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY))) {
+                        handleProductUsbDetach();
+                    }
+                    break;
             }
         }
     };
@@ -445,7 +456,7 @@ public class ProxyService extends Service {
                 startUsbProxyServer();
             }
             if (productUsbEnabled) {
-                productUsbReopenAttempts = 0;
+                productUsbRecovery.resetAttempts();
                 startProductUsbBridge();
             }
             if (systemHotspotActive) {
@@ -488,7 +499,7 @@ public class ProxyService extends Service {
             inspectStartupGroupWhenIdle();
         }
         if (productUsbEnabled) {
-            productUsbReopenAttempts = 0;
+            productUsbRecovery.resetAttempts();
             startProductUsbBridge();
         }
         status("Transports " + modeLabel() + " active");
@@ -549,7 +560,9 @@ public class ProxyService extends Service {
         closeWifiProxyServer();
         closeUsbProxyServer();
         unregisterReceiver(productUsbReceiver);
+        productUsbEnabled = false;
         closeProductUsbBridge(false);
+        clearProductUsbPermissionNotification();
         productUsbStatus = "not active";
         if (networkSelector != null) {
             networkSelector.close();
@@ -786,6 +799,7 @@ public class ProxyService extends Service {
         productUsbEnabled = primaryMode == Mode.PRODUCT_USB;
         if (currentMode == Mode.PRODUCT_USB && !productUsbEnabled) {
             closeProductUsbBridge(true);
+            clearProductUsbPermissionNotification();
         }
         currentMode = primaryMode;
         saveMode(primaryMode);
@@ -1831,12 +1845,39 @@ public class ProxyService extends Service {
     @android.annotation.SuppressLint("UnspecifiedRegisterReceiverFlag")
     private void registerProductUsbReceiver() {
         IntentFilter filter = new IntentFilter(UsbManager.ACTION_USB_ACCESSORY_DETACHED);
+        filter.addAction(ACTION_USB_STATE);
         filter.addAction(Intent.ACTION_USER_PRESENT);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(productUsbReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
             registerReceiver(productUsbReceiver, filter);
         }
+    }
+
+    // MainActivity and the service share the app's main thread.
+    static boolean hasProductUsbBridge() {
+        return productUsbBridgeConnected;
+    }
+
+    private boolean hasProductUsbAccessory() {
+        return ProductUsbBridge.accessory(getSystemService(UsbManager.class)) != null;
+    }
+
+    private void reopenAttachedProductUsb(long delayMillis) {
+        if (productUsbBridge == null && hasProductUsbAccessory()) {
+            productUsbRecovery.accessorySeen();
+            productUsbRecovery.resetAttempts();
+            scheduleProductUsbReopen(delayMillis, false);
+        }
+    }
+
+    private void handleProductUsbDetach() {
+        if (!productUsbRecovery.detached()) return;
+        closeProductUsbBridge(false);
+        clearProductUsbPermissionNotification();
+        productUsbStatus = "accessory disconnected";
+        status("Product USB accessory detached");
+        scheduleProductUsbReopen();
     }
 
     private void startProductUsbBridge() {
@@ -1848,7 +1889,10 @@ public class ProxyService extends Service {
         int port = proxy == null ? -1 : proxy.getPort();
         if (port <= 0 || networkSelector == null) {
             productUsbStatus = "proxy unavailable";
-            status("Product USB bridge waiting for proxy port");
+            if (productUsbRecovery.shouldLogFailure()) {
+                status("Product USB bridge waiting for proxy port");
+            }
+            scheduleProductUsbReopen();
             return;
         }
         int generation = productUsbGeneration;
@@ -1860,27 +1904,38 @@ public class ProxyService extends Service {
         ProductUsbBridge.StartResult result = productUsbBridge.start();
         switch (result) {
             case CONNECTED:
-                productUsbReopenAttempts = 0;
+                productUsbBridgeConnected = true;
+                productUsbRecovery.accessorySeen();
+                productUsbRecovery.resetAttempts();
+                clearProductUsbPermissionNotification();
                 productUsbStatus = "permission granted; bridge connected";
                 status("Product USB bridge connected");
                 return;
             case PERMISSION_REQUIRED:
+                productUsbRecovery.accessorySeen();
                 productUsbStatus = "permission missing";
+                showProductUsbPermissionNotification();
                 break;
             case NOT_CONNECTED:
                 productUsbStatus = "accessory disconnected";
+                clearProductUsbPermissionNotification();
                 break;
             case OPEN_FAILED:
+                productUsbRecovery.accessorySeen();
                 productUsbStatus = "accessory open failed";
                 break;
         }
         closeProductUsbBridge(false);
-        if (productUsbReopenAttempts == 0 || productUsbReopenAttempts == PRODUCT_USB_REOPEN_LIMIT) {
+        if (productUsbRecovery.shouldLogFailure()) {
             status("Product USB " + productUsbStatus);
         }
         // Re-enumeration and Android permission delivery can both outlast
         // the first retry. Never request permission from the background.
-        scheduleProductUsbReopen();
+        if (result == ProductUsbBridge.StartResult.PERMISSION_REQUIRED) {
+            scheduleProductUsbReopen(ProductUsbRecovery.WATCH_DELAY_MS, true);
+        } else {
+            scheduleProductUsbReopen();
+        }
     }
 
     private void productUsbBridgeStatus(int generation, String line) {
@@ -1911,22 +1966,78 @@ public class ProxyService extends Service {
     }
 
     private void scheduleProductUsbReopen() {
-        if (productUsbEnabled && productUsbReopenAttempts < PRODUCT_USB_REOPEN_LIMIT) {
-            long delay = PRODUCT_USB_REOPEN_DELAY_MS << productUsbReopenAttempts;
-            productUsbReopenAttempts++;
-            mainHandler.postDelayed(productUsbReopen, delay);
+        if (!productUsbEnabled) return;
+        ProductUsbRecovery.Retry retry = productUsbRecovery.nextRetry();
+        scheduleProductUsbReopen(retry.delayMillis(), retry.watchOnly());
+    }
+
+    private void scheduleProductUsbReopen(long delayMillis, boolean watchOnly) {
+        cancelProductUsbReopen();
+        int generation = productUsbGeneration;
+        productUsbReopen = () -> {
+            productUsbReopen = null;
+            if (!ProductUsbRecovery.canReopen(productUsbEnabled, productUsbBridge != null,
+                    productUsbGeneration, generation)) {
+                return;
+            }
+            if (watchOnly) {
+                if (!hasProductUsbAccessory()) {
+                    clearProductUsbPermissionNotification();
+                    scheduleProductUsbReopen(ProductUsbRecovery.WATCH_DELAY_MS, true);
+                    return;
+                }
+                productUsbRecovery.resetAttempts();
+            }
+            startProductUsbBridge();
+        };
+        mainHandler.postDelayed(productUsbReopen, delayMillis);
+    }
+
+    private void cancelProductUsbReopen() {
+        if (productUsbReopen != null) {
+            mainHandler.removeCallbacks(productUsbReopen);
+            productUsbReopen = null;
         }
     }
 
     private void closeProductUsbBridge(boolean resetStatus) {
         productUsbGeneration++;
-        mainHandler.removeCallbacks(productUsbReopen);
+        cancelProductUsbReopen();
+        productUsbBridgeConnected = false;
         if (productUsbBridge != null) {
             productUsbBridge.close();
             productUsbBridge = null;
         }
         if (resetStatus) {
             productUsbStatus = "permission missing";
+        }
+    }
+
+    private void showProductUsbPermissionNotification() {
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if ((Build.VERSION.SDK_INT >= 24 && !manager.areNotificationsEnabled())
+                || !productUsbRecovery.showPermissionNotice()) {
+            return;
+        }
+        Intent intent = new Intent(this, MainActivity.class)
+                .setAction(MainActivity.ACTION_RECONNECT_PRODUCT_USB)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent openApp = PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE);
+        Notification.Builder notification = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(this, CHANNEL_ID)
+                : new Notification.Builder(this);
+        manager.notify(PRODUCT_USB_PERMISSION_NOTIFICATION_ID, notification
+                .setSmallIcon(R.drawable.ic_app)
+                .setContentTitle("PdaLink USB")
+                .setContentText(getString(R.string.product_usb_reconnect_notification))
+                .setContentIntent(openApp)
+                .setAutoCancel(true)
+                .build());
+    }
+
+    private void clearProductUsbPermissionNotification() {
+        if (productUsbRecovery.clearPermissionNotice()) {
+            getSystemService(NotificationManager.class).cancel(PRODUCT_USB_PERMISSION_NOTIFICATION_ID);
         }
     }
 

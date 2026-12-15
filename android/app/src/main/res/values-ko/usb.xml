@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="product_usb_reconnect_notification">PdaLink USB를 다시 연결하려면 탭하세요</string>
+</resources>

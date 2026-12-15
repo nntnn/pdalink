@@ -208,7 +208,17 @@ enum SystemCommand {
 
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
-    let paths = Paths::discover()?;
+    let executable = std::env::args_os().next();
+    let paths = if executable
+        .as_deref()
+        .and_then(|arg| Path::new(arg).file_name())
+        == Some("pdalink-aoa".as_ref())
+    {
+        // The installed AOA pilot's systemd unit sets this even when the shell does not.
+        Paths::discover_with_state_default(Some("~/.local/state/pdalink-rust"))?
+    } else {
+        Paths::discover()?
+    };
     let cancel = CancellationToken::new();
     let listener = tokio::spawn(watch_signals(cancel.clone()));
     let result = dispatch(cli.command, paths, &cancel).await;

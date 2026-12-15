@@ -221,4 +221,5 @@
     <string name="system_hotspot_outside_tunnel">WireGuard 터널을 거치지 않는 핫스팟 트래픽에는 테더링 데이터가 사용됩니다.</string>
     <string name="system_hotspot_waiting_gateway">모바일 핫스팟의 IP 주소를 기다리는 중입니다.</string>
     <string name="system_hotspot_gateway_changed">핫스팟 주소가 바뀌어 WireGuard QR이 변경되었습니다. 새 QR로 핫스팟 터널을 다시 추가하세요.</string>
+    <string name="product_usb_reconnect_notification">Tap to reconnect PdaLink USB</string>
 </resources>

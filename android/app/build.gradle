@@ -19,7 +19,7 @@ android {
         applicationId "dev.pdalink.prototype"
         minSdk 23
         targetSdk 35
-        versionCode providers.gradleProperty("pdalinkVersionCode").map { it.toInteger() }.getOrElse(3)
+        versionCode providers.gradleProperty("pdalinkVersionCode").map { it.toInteger() }.getOrElse(4)
         versionName "0.1.0"
     }
 
