@@ -118,6 +118,7 @@ try {
     exit 1
 } catch {
     if ($_.Exception.Message -notmatch 'private IPv4') { throw }
+    exit 0
 }
 """
         result = subprocess.run(
